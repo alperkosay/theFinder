@@ -59,6 +59,7 @@ Tablolarda `Entry`, `VolumeInfo` gibi tipler [core.md › Tipler](core.md#tipler
 - `cut: true` taşır, aksi halde kopyalar. Volume'ler arasında (yerel disk ↔ S3) da çalışır.
 - `conflict`: `"rename"` (varsayılan, "ad (2)"), `"overwrite"` (var olan öğe silinir; dosyaysa eski hali sürüm geçmişine girer) ya da `"skip"`.
 - Bir klasör kendi içine taşınamaz: `MOVE_INTO_ITSELF`.
+- Gizli dosya içeren bir klasör başka bir volume'e taşınamaz, yalnızca kopyalanabilir: `HIDDEN_ITEMS`.
 
 ### Silme ve çöp kutusu
 
@@ -184,6 +185,7 @@ Yanıt: `{ results: TransformResult[] }`. Her dosya kendi sonucunu bildirir; bir
 | `EXTENSION_DENIED` | 403 | Uzantı izin listesinde değil ya da yasak listesinde |
 | `TOO_LARGE` | 413 | Yükleme, parça, düzenleme, görsel ya da arşiv sınırı aşıldı |
 | `MOVE_INTO_ITSELF` | 400 | Klasör kendi içine taşınmak istendi |
+| `HIDDEN_ITEMS` | 409 | Gizli dosya içeren klasör başka bir volume'e taşınmak istendi |
 | `UNSUPPORTED` | 400 | Metin olmayan dosya `get` ile istendi, `.zip` olmayan dosya açılmak istendi, sunucuda görsel işleme kapalı |
 | `INVALID_ARCHIVE` | 400 | Bozuk zip |
 | `INVALID_IMAGE` | 400 | Görsel çözülemedi |

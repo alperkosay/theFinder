@@ -59,6 +59,7 @@ Types such as `Entry` and `VolumeInfo` in the tables are defined in [core.md ›
 - `cut: true` moves, otherwise copies. Works across volumes too (local disk ↔ S3).
 - `conflict`: `"rename"` (default, "name (2)"), `"overwrite"` (the existing item is removed; if it is a file its old content goes into version history) or `"skip"`.
 - A folder cannot be moved into itself: `MOVE_INTO_ITSELF`.
+- A folder with hidden files cannot be moved to another volume, only copied: `HIDDEN_ITEMS`.
 
 ### Deleting and trash
 
@@ -184,6 +185,7 @@ Response: `{ results: TransformResult[] }`. Each file reports its own result; an
 | `EXTENSION_DENIED` | 403 | The extension is not on the allow list or is on the deny list |
 | `TOO_LARGE` | 413 | Upload, chunk, edit, image or archive limit exceeded |
 | `MOVE_INTO_ITSELF` | 400 | Tried to move a folder into itself |
+| `HIDDEN_ITEMS` | 409 | Tried to move a folder with hidden files to another volume |
 | `UNSUPPORTED` | 400 | A non-text file was requested with `get`, a non-`.zip` file was extracted, image processing is off on the server |
 | `INVALID_ARCHIVE` | 400 | Corrupt zip |
 | `INVALID_IMAGE` | 400 | The image could not be decoded |

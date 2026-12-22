@@ -77,6 +77,7 @@ export function toNodeHandler(handler: FetchHandler) {
   return async (req: IncomingMessage, res: ServerResponse, next?: Next): Promise<void> => {
     // Lets long scans stop when the browser cancels the request or goes away.
     const gone = new AbortController();
+    req.once("aborted", () => gone.abort()); // the only sign Bun gives before the response starts
     res.once("close", () => {
       if (!res.writableFinished) gone.abort();
     });
