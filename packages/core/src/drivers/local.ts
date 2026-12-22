@@ -325,12 +325,16 @@ export class LocalDriver implements StorageDriver {
     } else if (session.includes("/") || session.includes("\\") || session.includes(":") || !session.startsWith(".") || !session.endsWith(UPLOAD_SUFFIX)) {
       throw new TheFinderError("BAD_REQUEST", "Invalid upload session");
     }
+    if (!chunk.session && chunk.offset !== 0) throw new TheFinderError("BAD_REQUEST", "Invalid chunk offset");
     const tmp = nodePath.join(dir, session);
     const handle = await fs.open(tmp, chunk.session ? "r+" : "wx").catch((e) => {
       if (isMissing(e)) throw new TheFinderError("BAD_REQUEST", "Upload session expired");
       throw e;
     });
     try {
+      // Chunks arrive in order. Writing past the end would let a tiny request claim the whole
+      // declared size on disk, filled with zeros.
+      if (chunk.offset > (await handle.stat()).size) throw new TheFinderError("BAD_REQUEST", "Invalid chunk offset");
       await handle.write(chunk.data, 0, chunk.data.byteLength, chunk.offset);
     } finally {
       await handle.close();

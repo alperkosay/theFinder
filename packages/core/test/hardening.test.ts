@@ -1,10 +1,10 @@
 // Regression tests for the issues found by the second security and performance review.
 import { existsSync } from "node:fs";
-import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { localDriver } from "../src/drivers/local";
-import { createTheFinder, type TheFinderOptions, type VolumeOptions } from "../src/index";
+import { createTheFinder, type TheFinder, type TheFinderOptions, type VolumeOptions } from "../src/index";
 import { api, id, tempDir } from "./helpers";
 
 let dir: string;
@@ -118,5 +118,41 @@ describe("links inside the root", () => {
     expect((await a.ok("get", { id: id("v", "/link/o.txt") })).content).toBe("open");
     expect(await a.fail("get", { id: id("v", "/link/O.txt") })).toBe("NOT_FOUND");
     expect((await a.ok("ls", { id: root })).entries.map((e: { name: string }) => e.name).sort()).toEqual(["Open", "link", "secret", "store"]);
+  });
+});
+
+describe("small requests cannot use up the server", () => {
+  const chunk = async (finder: TheFinder, fields: Record<string, string>, data: Uint8Array) => {
+    const form = new FormData();
+    for (const [k, v] of Object.entries({ cmd: "upload", dst: root, name: "big.bin", ...fields })) form.set(k, v);
+    form.set("chunk", new Blob([data as BlobPart]), "big.bin");
+    const res = await finder.handler(new Request("http://localhost/", { method: "POST", headers: { "x-thefinder": "1" }, body: form }));
+    return (await res.json()) as { ok: boolean; data: { session: string }; error: { code: string } };
+  };
+
+  it("an upload chunk cannot leave a hole in the file", async () => {
+    const finder = createTheFinder({ volumes: [{ id: "v", driver: localDriver({ root: dir }) }] });
+    const size = 2 ** 30;
+    const first = await chunk(finder, { size: String(size), index: "0", total: "1", offset: String(size - 4) }, new Uint8Array(4));
+    expect(first.error.code).toBe("BAD_REQUEST");
+    expect(await readdir(dir)).toEqual([]);
+    const { data } = await chunk(finder, { size: String(size), index: "0", total: "3", offset: "0" }, new Uint8Array(4));
+    const second = await chunk(finder, { size: String(size), index: "1", total: "3", offset: String(size - 8), session: data.session }, new Uint8Array(4));
+    expect(second.error.code).toBe("BAD_REQUEST");
+  });
+
+  it("extract limits the number of entries and the size of each file, and cleans up after itself", async () => {
+    for (const n of [1, 2, 3]) await put(`src/${n}.txt`, "x".repeat(5000));
+    const { entry } = await one().ok("archive", { ids: [id("v", "/src")], name: "a.zip" });
+    expect(await one({}, { maxExtractEntries: 2 }).fail("extract", { id: entry.id })).toBe("TOO_LARGE");
+    const limited = await one({ maxUploadSize: 1000 }).ok("extract", { id: entry.id });
+    expect(limited.skipped).toBe(3);
+
+    // Same archive, lying about the sizes in its central directory.
+    const zip = await readFile(join(dir, "a.zip"));
+    for (let i = zip.indexOf("PK\x01\x02", 0, "latin1"); i >= 0; i = zip.indexOf("PK\x01\x02", i + 4, "latin1")) zip.writeUInt32LE(10, i + 24);
+    await writeFile(join(dir, "lie.zip"), zip);
+    expect(await one({ maxUploadSize: 1000 }).fail("extract", { id: id("v", "/lie.zip") })).toBe("TOO_LARGE");
+    expect(has("lie")).toBe(false);
   });
 });

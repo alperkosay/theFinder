@@ -1020,7 +1020,7 @@ export class TheFinder {
     vol.assertCan("write", dir);
 
     const read = (range: { start: number; end: number }) => vol.driver.read(path, range);
-    const entries = await readZipEntries(read, stat.size);
+    const entries = await readZipEntries(read, stat.size, this.options.maxExtractEntries ?? 50_000);
     const maxTotal = this.options.maxExtractSize ?? 4 * 1024 * MiB;
     const declared = entries.reduce((n, e) => n + e.size, 0);
     if (declared > maxTotal) throw new TheFinderError("TOO_LARGE", "Archive is too large to extract");
@@ -1037,41 +1037,52 @@ export class TheFinder {
     };
     let written = 0;
     let skipped = 0;
-    for (const e of entries) {
-      let rel: VolumePath;
-      try {
-        rel = normalizePath(e.name);
-        // Zip-slip protection: every segment must be a valid single name.
-        for (const seg of rel.split("/").filter(Boolean)) vol.validateName(seg);
-      } catch {
-        skipped++;
-        continue;
+    try {
+      for (const e of entries) {
+        let rel: VolumePath;
+        try {
+          rel = normalizePath(e.name);
+          // Zip-slip protection: every segment must be a valid single name.
+          for (const seg of rel.split("/").filter(Boolean)) vol.validateName(seg);
+        } catch {
+          skipped++;
+          continue;
+        }
+        if (rel === "/" || rel.startsWith("/__MACOSX") || rel.endsWith("/.DS_Store")) continue;
+        const out = root + rel;
+        if (vol.isHiddenPath(out) || !writable(out)) {
+          skipped++;
+          continue;
+        }
+        if (e.dir) {
+          await vol.mkdirp(out);
+          continue;
+        }
+        try {
+          vol.assertExtensionAllowed(basename(out));
+          this.assertWriteSize(vol, e.size, false);
+        } catch {
+          skipped++;
+          continue;
+        }
+        await vol.mkdirp(dirname(out));
+        const maxFile = vol.options.maxUploadSize ?? Infinity;
+        let fileSize = 0;
+        const counter = new TransformStream<Uint8Array, Uint8Array>({
+          transform(chunk, controller) {
+            written += chunk.byteLength;
+            fileSize += chunk.byteLength;
+            // The sizes an archive declares may be lies: count what really comes out.
+            if (written > maxTotal || fileSize > maxFile) throw new TheFinderError("TOO_LARGE", "Archive is too large to extract");
+            controller.enqueue(chunk);
+          },
+        });
+        await vol.driver.write(out, (await openZipEntry(read, e)).pipeThrough(counter));
       }
-      if (rel === "/" || rel.startsWith("/__MACOSX") || rel.endsWith("/.DS_Store")) continue;
-      const out = root + rel;
-      if (vol.isHiddenPath(out) || !writable(out)) {
-        skipped++;
-        continue;
-      }
-      if (e.dir) {
-        await vol.mkdirp(out);
-        continue;
-      }
-      try {
-        vol.assertExtensionAllowed(basename(out));
-      } catch {
-        skipped++;
-        continue;
-      }
-      await vol.mkdirp(dirname(out));
-      const counter = new TransformStream<Uint8Array, Uint8Array>({
-        transform(chunk, controller) {
-          written += chunk.byteLength;
-          if (written > maxTotal) throw new TheFinderError("TOO_LARGE", "Archive is too large to extract");
-          controller.enqueue(chunk);
-        },
-      });
-      await vol.driver.write(out, (await openZipEntry(read, e)).pipeThrough(counter));
+    } catch (e) {
+      // The folder was created by this command: do not leave a half-extracted archive on the disk.
+      await vol.driver.remove(root).catch(() => {});
+      throw e;
     }
     return { entry: await this.entryAt(vol, root), skipped };
   }

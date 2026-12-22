@@ -344,6 +344,8 @@ export interface TheFinderOptions {
   maxImageSize?: number;
   /** Max total uncompressed size when extracting an archive (zip bomb guard). Default: 4 GiB. */
   maxExtractSize?: number;
+  /** Max number of files and folders in an archive that `extract` accepts. Default: 50 000. */
+  maxExtractEntries?: number;
   /**
    * Max size of a POST body. Larger requests are refused before they are buffered, and before
    * `authorize` runs. Must fit an upload chunk (`chunkSize`) plus form overhead. Default: no limit.
