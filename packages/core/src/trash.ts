@@ -90,10 +90,10 @@ function toEntry(vol: Volume, tid: string, meta: TrashMeta): Entry {
 }
 
 /** Moves an item into the trash. The sidecar is written first, so a crash never loses track of an item. */
-export async function moveToTrash(vol: Volume, stat: DriverStat): Promise<Entry> {
+export async function moveToTrash(vol: Volume, stat: DriverStat, options: { rootReady?: boolean } = {}): Promise<Entry> {
   const tid = newTid();
   const meta: TrashMeta = { v: 1, name: stat.name, originalPath: stat.path, deletedAt: Date.now(), kind: stat.kind, size: stat.size };
-  await vol.mkdirp(TRASH_ROOT);
+  if (!options.rootReady) await vol.mkdirp(TRASH_ROOT);
   await vol.driver.write(metaPath(tid), JSON.stringify(meta));
   try {
     await vol.driver.mkdir(itemDir(tid));

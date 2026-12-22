@@ -21,7 +21,7 @@ import type {
   VolumePath,
 } from "./types";
 import { THUMBS_ROOT, ThumbnailService } from "./thumbnails";
-import { emptyTrash, isReservedPath, listTrash, moveToTrash, parseTrashPath, purgeOne, restoreFromTrash, trashOrigin } from "./trash";
+import { emptyTrash, isReservedPath, listTrash, moveToTrash, parseTrashPath, purgeOne, RESERVED_NAMES, restoreFromTrash, trashOrigin } from "./trash";
 import {
   deleteVersions,
   forgetVersions,
@@ -201,8 +201,8 @@ export class TheFinder {
       tree: (e, p) => e.tree(p),
       parents: (e, p) => e.parents(p),
       info: (e, p) => e.info(p),
-      size: (e, p) => e.size(p),
-      search: (e, p) => e.search(p),
+      size: (e, p, ctx) => e.size(p, ctx.request.signal),
+      search: (e, p, ctx) => e.search(p, ctx.request.signal),
       mkdir: (e, p) => e.mkdir(p),
       mkfile: (e, p) => e.mkfile(p),
       rename: (e, p, _, c) => e.rename(p, c),
@@ -254,7 +254,8 @@ export class TheFinder {
       return result instanceof Response ? result : json({ ok: true, data: result });
     } catch (e) {
       const err = mapNativeError(e);
-      if (err.code === "INTERNAL") console.error("[thefinder]", ctx?.cmd ?? "", e);
+      // A client that went away is no failure; nobody reads this response either.
+      if (err.code === "INTERNAL" && !request.signal.aborted) console.error("[thefinder]", ctx?.cmd ?? "", e);
       return json({ ok: false, error: { code: err.code, message: err.message } }, err.status);
     }
   };
@@ -316,13 +317,15 @@ export class TheFinder {
   /**
    * Depth-first walk below `path` (excluding `path` itself), skipping hidden items, and items the
    * `permission` callback does not let the user read (so a readable folder never exposes an
-   * unreadable one inside it through search, size, download or archive).
+   * unreadable one inside it through search, size, download or archive). Stops when `signal` aborts:
+   * the UI cancels a search on every keystroke, and nobody is waiting for the rest of the old one.
    */
-  private async *walk(vol: Volume, path: VolumePath): AsyncGenerator<DriverStat> {
+  private async *walk(vol: Volume, path: VolumePath, signal?: AbortSignal): AsyncGenerator<DriverStat> {
+    signal?.throwIfAborted();
     for (const s of await vol.list(path)) {
       if (!vol.can("read", s.path)) continue;
       yield s;
-      if (s.kind === "dir") yield* this.walk(vol, s.path);
+      if (s.kind === "dir") yield* this.walk(vol, s.path, signal);
     }
   }
 
@@ -437,7 +440,7 @@ export class TheFinder {
     };
   }
 
-  private async size(p: Params) {
+  private async size(p: Params, signal: AbortSignal) {
     let size = 0;
     let files = 0;
     let dirs = 0;
@@ -450,7 +453,7 @@ export class TheFinder {
         files++;
         continue;
       }
-      for await (const s of this.walk(vol, path)) {
+      for await (const s of this.walk(vol, path, signal)) {
         if (s.kind === "dir") {
           dirs++;
         } else {
@@ -462,30 +465,35 @@ export class TheFinder {
     return { size, files, dirs };
   }
 
-  private async search(p: Params) {
+  private async search(p: Params, signal: AbortSignal) {
     const { vol, path } = this.target(p.id);
     vol.assertCan("read", path);
     const q = fold(str(p, "q").trim());
     if (!q) return { entries: [] };
     const limit = this.options.searchLimit;
     const results: Entry[] = [];
+    let truncated = false;
     if (vol.driver.search) {
       const match = (name: string) => fold(name).includes(q);
       const readable = (p: VolumePath): boolean => {
         for (let cur = p; cur !== path && cur !== "/"; cur = dirname(cur)) if (!vol.can("read", cur)) return false;
         return true;
       };
-      for (const s of await vol.driver.search(path, match, limit * 2)) {
+      for (const s of await vol.driver.search(path, match, limit * 2, {
+        signal,
+        exclude: [...RESERVED_NAMES].map((n) => `/${n}`),
+        onTruncated: () => (truncated = true),
+      })) {
         if (!vol.isHiddenPath(s.path) && readable(s.path)) results.push(vol.entry(s));
         if (results.length >= limit) break;
       }
     } else {
-      for await (const s of this.walk(vol, path)) {
+      for await (const s of this.walk(vol, path, signal)) {
         if (fold(s.name).includes(q)) results.push(vol.entry(s));
         if (results.length >= limit) break;
       }
     }
-    return { entries: results, truncated: results.length >= limit };
+    return { entries: results, truncated: truncated || results.length >= limit };
   }
 
   // --- create / modify -----------------------------------------------------------------------
@@ -558,6 +566,7 @@ export class TheFinder {
     const permanent = bool(p, "permanent");
     const removed: string[] = [];
     const trashed: Entry[] = [];
+    const trashReady = new Set<Volume>();
     const histories = new HistoryIndex();
     for (const id of list(p, "ids")) {
       const { vol, path } = this.target(id);
@@ -566,7 +575,8 @@ export class TheFinder {
       const stat = await vol.stat(path);
       await this.assertTree(vol, path, "delete");
       if (!permanent && vol.trash.enabled) {
-        const entry = await moveToTrash(vol, stat);
+        const entry = await moveToTrash(vol, stat, { rootReady: trashReady.has(vol) });
+        trashReady.add(vol);
         trashed.push(entry);
         changes.push({ type: "trashed", volume: vol.id, path, kind: stat.kind, trashId: entry.trash!.id });
       } else {

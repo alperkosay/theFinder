@@ -2,7 +2,7 @@ import { TheFinderError } from "../errors";
 import { mimeOf } from "../mime";
 import { contentDisposition } from "../serve";
 import { concatBytes, mapLimit, toUint8 } from "../stream";
-import type { ByteRange, DriverStat, StorageDriver, UploadChunk, UploadChunkResult, VolumePath, WriteData } from "../types";
+import type { ByteRange, DriverSearchOptions, DriverStat, EntryKind, StorageDriver, UploadChunk, UploadChunkResult, VolumePath, WriteData } from "../types";
 import { buildQuery, encodeKey, presignUrl, signRequest, type Credentials } from "./sigv4";
 
 export interface S3DriverOptions {
@@ -173,7 +173,7 @@ export class S3Driver implements StorageDriver {
     return text;
   }
 
-  private async listPage(prefix: string, delimiter: string | undefined, token?: string, maxKeys = 1000): Promise<ListPage> {
+  private async listPage(prefix: string, delimiter: string | undefined, token?: string, maxKeys = 1000, startAfter?: string): Promise<ListPage> {
     const res = await this.send("GET", "", {
       query: {
         "list-type": "2",
@@ -181,6 +181,7 @@ export class S3Driver implements StorageDriver {
         delimiter,
         "continuation-token": token,
         "max-keys": String(maxKeys),
+        "start-after": startAfter,
       },
     });
     const xml = await res.text();
@@ -305,10 +306,10 @@ export class S3Driver implements StorageDriver {
     }
   }
 
-  async remove(path: VolumePath): Promise<void> {
-    const stat = await this.stat(path);
-    if (!stat) return;
-    if (stat.kind === "file") {
+  async remove(path: VolumePath, kind?: EntryKind): Promise<void> {
+    kind ??= (await this.stat(path))?.kind;
+    if (!kind) return;
+    if (kind === "file") {
       await this.send("DELETE", this.key(path));
       return;
     }
@@ -331,12 +332,17 @@ export class S3Driver implements StorageDriver {
   }
 
   async copy(from: VolumePath, to: VolumePath): Promise<void> {
+    await this.copyTree(from, to);
+  }
+
+  /** Returns what was copied, so that a move does not have to look it up again. */
+  private async copyTree(from: VolumePath, to: VolumePath): Promise<EntryKind> {
     const stat = await this.stat(from);
     if (!stat) throw new TheFinderError("NOT_FOUND", "File not found");
     if (await this.stat(to)) throw new TheFinderError("EXISTS", "Target already exists");
     if (stat.kind === "file") {
       await this.copyObject(this.key(from), this.key(to), stat.size);
-      return;
+      return "file";
     }
     const src = this.dirKey(from);
     const dst = this.dirKey(to);
@@ -344,6 +350,7 @@ export class S3Driver implements StorageDriver {
     const objects: S3Object[] = [];
     for await (const page of this.listAll(src)) objects.push(...page.objects.filter((o) => o.key !== src));
     await mapLimit(objects, 8, (o) => this.copyObject(o.key, dst + o.key.slice(src.length), o.size));
+    return "dir";
   }
 
   async move(from: VolumePath, to: VolumePath): Promise<void> {
@@ -355,8 +362,7 @@ export class S3Driver implements StorageDriver {
       await this.move(tmp, to);
       return;
     }
-    await this.copy(from, to);
-    await this.remove(from);
+    await this.remove(from, await this.copyTree(from, to));
   }
 
   // --- multipart -------------------------------------------------------------------------------
@@ -441,13 +447,24 @@ export class S3Driver implements StorageDriver {
 
   // --- search & delivery -----------------------------------------------------------------------
 
-  async search(path: VolumePath, match: (name: string) => boolean, limit: number): Promise<DriverStat[]> {
+  async search(path: VolumePath, match: (name: string) => boolean, limit: number, options: DriverSearchOptions = {}): Promise<DriverStat[]> {
     const root = this.dirKey(path);
+    const { maxScanned = 100_000, signal, onTruncated } = options; // keeps a single request bounded
+    const excluded = (options.exclude ?? []).map((p) => this.dirKey(p)).filter((p) => p.startsWith(root));
+    const jumped = new Set<string>();
     const out: DriverStat[] = [];
     const seenDirs = new Set<string>();
     let scanned = 0;
-    for await (const page of this.listAll(root)) {
+    let token: string | undefined;
+    let startAfter: string | undefined;
+    do {
+      signal?.throwIfAborted();
+      const page = await this.listPage(root, undefined, token, 1000, startAfter);
+      token = page.next;
+      startAfter = undefined;
       for (const o of page.objects) {
+        if (excluded.some((p) => o.key.startsWith(p))) continue;
+        scanned++;
         const rel = o.key.slice(root.length);
         const segments = rel.split("/");
         // Folders only exist implicitly through their keys; surface each one once.
@@ -461,9 +478,19 @@ export class S3Driver implements StorageDriver {
         if (name && match(name)) out.push({ name, path: this.pathOf(o.key), kind: "file", size: o.size, mtime: o.mtime });
         if (out.length >= limit) return out;
       }
-      scanned += page.objects.length;
-      if (scanned > 100_000) break; // keep a single search request bounded
-    }
+      if (token && scanned >= maxScanned) {
+        onTruncated?.();
+        break;
+      }
+      // A page that ends inside an excluded folder: continue behind it instead of listing the rest.
+      const last = page.objects[page.objects.length - 1]?.key ?? "";
+      const inside = token ? excluded.find((p) => last.startsWith(p) && !jumped.has(p)) : undefined;
+      if (inside) {
+        jumped.add(inside); // once: a service that ignores start-after must not loop
+        token = undefined;
+        startAfter = inside + "\u{10FFFF}";
+      }
+    } while (token || startAfter);
     return out;
   }
 

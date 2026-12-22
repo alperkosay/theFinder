@@ -9,8 +9,9 @@ import type { DriverStat, StorageDriver, VolumePath } from "./types";
 export async function walkAll(driver: StorageDriver, root: VolumePath, limit = 500_000): Promise<{ items: DriverStat[]; truncated: boolean }> {
   if (!(await driver.stat(root))) return { items: [], truncated: false };
   if (driver.search) {
-    const items = await driver.search(root, () => true, limit);
-    return { items, truncated: items.length >= limit };
+    let truncated = false;
+    const items = await driver.search(root, () => true, limit, { maxScanned: limit, onTruncated: () => (truncated = true) });
+    return { items, truncated: truncated || items.length >= limit };
   }
   const items: DriverStat[] = [];
   let level: VolumePath[] = [root];

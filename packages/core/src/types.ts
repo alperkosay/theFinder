@@ -47,6 +47,17 @@ export interface UploadChunkResult {
   done: boolean;
 }
 
+export interface DriverSearchOptions {
+  /** Stop after looking at this many items. Default: up to the driver. */
+  maxScanned?: number;
+  /** Folders to leave out of the scan, as volume paths. */
+  exclude?: VolumePath[];
+  /** Stops the scan when the client is gone. */
+  signal?: AbortSignal;
+  /** Called when the scan stopped before the end, so the result may be incomplete. */
+  onTruncated?: () => void;
+}
+
 /**
  * Storage backend contract. Every command in the engine is implemented on top of these
  * primitives, so adding a new backend (FTP, Azure, Google Drive...) means implementing this interface.
@@ -62,8 +73,8 @@ export interface StorageDriver {
   mkdir(path: VolumePath): Promise<void>;
   read(path: VolumePath, range?: ByteRange): Promise<ReadableStream<Uint8Array>>;
   write(path: VolumePath, data: WriteData): Promise<void>;
-  /** Removes a file, or a directory recursively. */
-  remove(path: VolumePath): Promise<void>;
+  /** Removes a file, or a directory recursively. `kind` is given when known, to save a lookup. */
+  remove(path: VolumePath, kind?: EntryKind): Promise<void>;
   /** Copies a file, or a directory recursively. Destination must not exist. */
   copy(from: VolumePath, to: VolumePath): Promise<void>;
   /** Moves/renames a file or directory. Destination must not exist. */
@@ -74,7 +85,7 @@ export interface StorageDriver {
    * Optional fast recursive search below `path`. Return entries whose name satisfies `match`,
    * at most `limit`. The engine falls back to a tree walk when missing.
    */
-  search?(path: VolumePath, match: (name: string) => boolean, limit: number): Promise<DriverStat[]>;
+  search?(path: VolumePath, match: (name: string) => boolean, limit: number, options?: DriverSearchOptions): Promise<DriverStat[]>;
   /**
    * Optional direct URL for a file (e.g. an S3 presigned URL). When it returns a URL the
    * engine redirects instead of streaming the file through the server.

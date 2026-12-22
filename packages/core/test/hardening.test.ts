@@ -1,6 +1,7 @@
 // Regression tests for the issues found by the second security and performance review.
 import { existsSync } from "node:fs";
 import { mkdir, readdir, readFile, symlink, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
 import { join } from "node:path";
 import sharp from "sharp";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -8,7 +9,10 @@ import { localDriver } from "../src/drivers/local";
 import { s3Driver } from "../src/drivers/s3";
 import { createTheFinder, type TheFinder, type TheFinderOptions, type VolumeOptions } from "../src/index";
 import { sharpImages, sharpThumbnailer } from "../src/sharp";
-import { api, id, tempDir } from "./helpers";
+import { toNodeHandler } from "../src/adapters/node";
+import { crc32, crc32Table } from "../src/zip/crc32";
+import { fakeS3 } from "./fake-s3";
+import { api, bytes, id, tempDir } from "./helpers";
 
 let dir: string;
 let cleanup: () => Promise<void>;
@@ -229,5 +233,82 @@ describe("version histories", () => {
     await a.ok("rm", { ids: ["a", "b", "c"].map((f) => id("v", `/out/${f}`)), permanent: true });
     expect(reads.mock.calls.filter(([path]) => path.endsWith("file.json"))).toHaveLength(3);
     expect(await readdir(join(dir, ".tf-versions"))).toEqual([]);
+  });
+});
+
+describe("scans", () => {
+  const s3 = () => {
+    const fake = fakeS3("b");
+    const driver = s3Driver({ bucket: "b", endpoint: "http://s3.test", accessKeyId: "k", secretAccessKey: "s", fetch: fake.fetch });
+    const add = (key: string) => fake.objects.set(key, { body: new Uint8Array(1), mtime: 1, type: "" });
+    return { ...fake, driver, add, a: api(createTheFinder({ volumes: [{ id: "v", driver }] })) };
+  };
+
+  it("S3 search says when it stopped early", async () => {
+    const { driver, add } = s3();
+    for (let i = 0; i < 2500; i++) add(`f${String(i).padStart(5, "0")}`);
+    const onTruncated = vi.fn();
+    expect(await driver.search("/", (n) => n === "f02400", 10, { maxScanned: 1000, onTruncated })).toEqual([]);
+    expect(onTruncated).toHaveBeenCalledOnce();
+    onTruncated.mockClear();
+    expect(await driver.search("/", (n) => n === "f02400", 10, { onTruncated })).toHaveLength(1);
+    expect(onTruncated).not.toHaveBeenCalled();
+  });
+
+  it("S3 search skips the internal folders instead of listing them", async () => {
+    const { add, a, requests } = s3();
+    for (let i = 0; i < 5000; i++) add(`.tf-trash/t/report-${i}`);
+    add("-first/report.txt");
+    add("docs/report.txt");
+    const { entries, truncated } = await a.ok("search", { id: root, q: "report" });
+    expect(entries.map((e: { path: string }) => e.path).sort()).toEqual(["/-first/report.txt", "/docs/report.txt"]);
+    expect(truncated).toBe(false);
+    expect(requests.length).toBeLessThanOrEqual(2);
+  });
+
+  it("moving files to the trash on S3 takes a bounded number of requests", async () => {
+    const { add, requests, driver } = s3();
+    const a = api(createTheFinder({ volumes: [{ id: "v", driver }], thumbnails: { generator: sharpThumbnailer() } }));
+    const ids = Array.from({ length: 10 }, (_, i) => (add(`f${i}.jpg`), id("v", `/f${i}.jpg`)));
+    await a.ok("rm", { ids });
+    expect(requests.length).toBeLessThanOrEqual(10 * 11 + 3);
+  });
+
+  it("stop when the client cancels the request", async () => {
+    for (let i = 0; i < 20; i++) await put(`d${i}/x.txt`);
+    const driver = localDriver({ root: dir });
+    const finder = createTheFinder({ volumes: [{ id: "v", driver }] });
+    const controller = new AbortController();
+    const list = driver.list.bind(driver);
+    const lists = vi.spyOn(driver, "list").mockImplementation(async (path) => {
+      if (path === "/d3") controller.abort();
+      return list(path);
+    });
+    const url = `http://localhost/?${new URLSearchParams({ cmd: "search", id: root, q: "zzz" })}`;
+    expect((await finder.handler(new Request(url, { signal: controller.signal }))).ok).toBe(false);
+    expect(lists.mock.calls.length).toBeLessThan(20);
+  });
+
+  it("the Node adapter passes the cancellation on", async () => {
+    let aborted!: () => void;
+    const done = new Promise<void>((resolve) => (aborted = resolve));
+    const server = createServer(
+      toNodeHandler(async (request) => {
+        await new Promise<void>((resolve) => request.signal.addEventListener("abort", () => resolve()));
+        aborted();
+        return new Response("late");
+      }),
+    );
+    await new Promise<void>((resolve) => server.listen(0, resolve));
+    const controller = new AbortController();
+    const call = fetch(`http://localhost:${(server.address() as { port: number }).port}/`, { signal: controller.signal }).catch(() => {});
+    setTimeout(() => controller.abort(), 50);
+    await Promise.all([call, done]);
+    server.close();
+  });
+
+  it("native and table CRC-32 agree", () => {
+    const data = bytes(10_000);
+    expect(crc32(data.subarray(5000), crc32(data.subarray(0, 5000)))).toBe(crc32Table(data));
   });
 });

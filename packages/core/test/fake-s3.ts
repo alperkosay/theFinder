@@ -37,8 +37,10 @@ export function fakeS3(bucket = "test") {
       const prefix = q.get("prefix") ?? "";
       const delimiter = q.get("delimiter");
       const max = Number(q.get("max-keys") ?? 1000);
-      const start = Number(q.get("continuation-token") ?? 0);
-      const keys = [...objects.keys()].filter((k) => k.startsWith(prefix)).sort();
+      const token = q.get("continuation-token")?.split("|");
+      const start = Number(token?.[0] ?? 0);
+      const after = token?.[1] ?? q.get("start-after") ?? "";
+      const keys = [...objects.keys()].filter((k) => k.startsWith(prefix) && k > after).sort();
       const items: ({ key: string } | { prefix: string })[] = [];
       const seen = new Set<string>();
       for (const k of keys) {
@@ -56,7 +58,7 @@ export function fakeS3(bucket = "test") {
       const truncated = start + max < items.length;
       return xml(
         `<ListBucketResult><Prefix>${xmlEscape(prefix)}</Prefix><IsTruncated>${truncated}</IsTruncated>` +
-          (truncated ? `<NextContinuationToken>${start + max}</NextContinuationToken>` : "") +
+          (truncated ? `<NextContinuationToken>${start + max}|${xmlEscape(after)}</NextContinuationToken>` : "") +
           page
             .map((it) =>
               "key" in it

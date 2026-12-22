@@ -86,10 +86,10 @@ export class ThumbnailService {
 
   /** Best-effort removal of the cached thumbnails of a file that was deleted, moved or renamed. */
   async forget(vol: Volume, source: VolumePath): Promise<void> {
+    if (!this.extensions.has(extname(source))) return;
     await Promise.all(
       this.sizes.map(async (size) => {
-        const path = await this.pathFor(vol, source, size);
-        if (await vol.driver.stat(path).catch(() => null)) await vol.driver.remove(path).catch(() => {});
+        await vol.driver.remove(await this.pathFor(vol, source, size), "file").catch(() => {}); // usually not there
       }),
     );
   }

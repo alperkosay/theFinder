@@ -7,7 +7,7 @@ type NodeRequest = IncomingMessage & { originalUrl?: string; body?: unknown; pro
 type Next = (err?: unknown) => void;
 
 /** Builds a web Request from a Node request. Handles bodies that a framework already parsed. */
-export function toWebRequest(req: NodeRequest): Request {
+export function toWebRequest(req: NodeRequest, signal?: AbortSignal): Request {
   const encrypted = (req.socket as { encrypted?: boolean }).encrypted;
   const proto = (req.headers["x-forwarded-proto"] as string | undefined)?.split(",")[0] ?? req.protocol ?? (encrypted ? "https" : "http");
   const host = req.headers["x-forwarded-host"] ?? req.headers.host ?? "localhost";
@@ -21,7 +21,7 @@ export function toWebRequest(req: NodeRequest): Request {
   }
 
   const method = (req.method ?? "GET").toUpperCase();
-  const init: RequestInit & { duplex?: "half" } = { method, headers };
+  const init: RequestInit & { duplex?: "half" } = { method, headers, signal };
   if (method !== "GET" && method !== "HEAD") {
     if (req.body !== undefined && req.readableEnded) {
       // express.json(), fastify or koa-bodyparser consumed the stream; rebuild the body.
@@ -75,8 +75,13 @@ export async function sendWebResponse(res: ServerResponse, response: Response): 
  */
 export function toNodeHandler(handler: FetchHandler) {
   return async (req: IncomingMessage, res: ServerResponse, next?: Next): Promise<void> => {
+    // Lets long scans stop when the browser cancels the request or goes away.
+    const gone = new AbortController();
+    res.once("close", () => {
+      if (!res.writableFinished) gone.abort();
+    });
     try {
-      await sendWebResponse(res, await handler(toWebRequest(req)));
+      await sendWebResponse(res, await handler(toWebRequest(req, gone.signal)));
     } catch (e) {
       if (next) next(e);
       else {
