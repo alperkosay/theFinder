@@ -35,6 +35,8 @@ Returns `{ GET, POST, HEAD }`. If you export `HEAD` too, `HEAD` requests for Ran
 
 ## `createUploadsRoute(options?)`
 
+> **Not covered by the finder's `authorize` and `permission`:** every non-hidden file is public unless this route gets its own `authorize`.
+
 A file server for `app/uploads/[...path]/route.ts`. It reads files from disk on every request, so files uploaded after the build are served right away (which is not the case with `public/`).
 
 ```ts

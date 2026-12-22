@@ -47,6 +47,7 @@ Same as `new TheFinder(options)`. Throws an `Error` right away on a bad configur
 | `maxImageSize` | `number` | 60 MiB | Largest input for `transform` |
 | `maxExtractSize` | `number` | 4 GiB | Total size `extract` may unpack (zip-bomb protection) |
 | `csrfProtection` | `boolean` | `true` | Requires the `x-thefinder` header on `POST` requests |
+| `maxExtractEntries` | `number` | 50 000 | Number of files and folders an archive may contain for `extract` |
 | `maxRequestSize` | `number` | no limit | Max `POST` body size; larger bodies are refused before they are read. Leave room for one upload chunk (`chunkSize`) plus form overhead |
 
 ### `VolumeOptions`
@@ -311,6 +312,8 @@ interface ImageTransformOptions { format: ImageFormat; width?: number; height?: 
 ## Serving files
 
 ### `createFileServer(options)`
+
+> **Not covered by the finder's `authorize` and `permission`:** every non-hidden file is public unless this server gets its own `authorize`.
 
 A Web-standard handler that serves the files of a driver under a URL prefix.
 

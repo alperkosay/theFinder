@@ -95,6 +95,9 @@ const notFound = () => new Response("Not Found", { status: 404, headers: { "Cont
  * Works with `output: "standalone"`: files are read from disk at request time, never bundled,
  * and files uploaded after the build are served immediately (unlike `public/`).
  *
+ * The finder's `authorize` and `permission` do not apply here: every non-hidden file is public
+ * unless this route gets its own `authorize`.
+ *
  * ```ts
  * export const { GET, HEAD } = createUploadsRoute();
  * ```
