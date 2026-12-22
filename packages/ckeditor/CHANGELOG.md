@@ -1,5 +1,13 @@
 # @thefinder/ckeditor
 
+## 0.9.0
+
+### Patch Changes
+
+- Updated dependencies [caf466e]
+  - @thefinder/core@0.9.0
+  - @thefinder/react@0.9.0
+
 ## 0.8.0
 
 ### Patch Changes
