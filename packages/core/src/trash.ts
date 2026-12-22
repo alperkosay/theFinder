@@ -146,15 +146,23 @@ export async function countTrash(vol: Volume): Promise<number> {
  * Puts an item back where it was. Missing folders are recreated; name clashes get a numbered name.
  * Recorded in `changes` as soon as it is moved, with the path it actually went back to.
  */
-export async function restoreFromTrash(vol: Volume, tid: string, changes?: EntryChange[]): Promise<Entry> {
+export async function restoreFromTrash(
+  vol: Volume,
+  tid: string,
+  changes?: EntryChange[],
+  /** Throws when `source` may not go to `target`; `origin` is the path it was deleted from. */
+  check?: (source: DriverStat, target: VolumePath, origin: VolumePath) => Promise<void>,
+): Promise<Entry> {
   const meta = await readMeta(vol, tid);
   const source = joinPath(itemDir(tid), meta?.name ?? "");
-  if (!meta || !(await vol.driver.stat(source))) throw new TheFinderError("NOT_FOUND", "Item is no longer in the trash");
+  const item = meta && (await vol.driver.stat(source));
+  if (!item) throw new TheFinderError("NOT_FOUND", "Item is no longer in the trash");
   const dir = dirname(meta.originalPath);
   vol.assertCan("write", dir);
-  await vol.mkdirp(dir);
   const name = await vol.uniqueName(dir, meta.name, meta.kind === "dir");
   const target = joinPath(dir, name);
+  await check?.(item, target, meta.originalPath);
+  await vol.mkdirp(dir);
   await vol.driver.move(source, target);
   changes?.push({ type: "restored", volume: vol.id, trashId: tid, path: target, kind: meta.kind });
   await purgeOne(vol, tid);

@@ -4,7 +4,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { localDriver } from "../src/drivers/local";
-import { createTheFinder, type VolumeOptions } from "../src/index";
+import { createTheFinder, type TheFinderOptions, type VolumeOptions } from "../src/index";
 import { api, id, tempDir } from "./helpers";
 
 let dir: string;
@@ -55,5 +55,53 @@ describe("moving a folder to another volume never loses files", () => {
     await two().ok("paste", { ids: [id("a", "/site")], dst: id("b", "/"), cut: true });
     expect(has("b/site/sub/index.html")).toBe(true);
     expect(has("a/site")).toBe(false);
+  });
+});
+
+const one = (options: Partial<VolumeOptions> = {}, engine: Partial<TheFinderOptions> = {}) =>
+  api(createTheFinder({ volumes: [{ id: "v", driver: localDriver({ root: dir }), ...options }], ...engine }));
+const root = id("v", "/");
+
+describe("permission rules cannot be shaken off by moving things around", () => {
+  const noRead = (action: string, path: string) => !(action === "read" && path.startsWith("/docs/secret"));
+
+  it("rename and cut need read access on everything inside", async () => {
+    await put("docs/secret/s.txt", "top secret");
+    await put("out/keep.txt");
+    const a = one({ permission: noRead });
+    expect(await a.fail("rename", { id: id("v", "/docs"), name: "docs2" })).toBe("FORBIDDEN");
+    expect(await a.fail("paste", { ids: [id("v", "/docs")], dst: id("v", "/out"), cut: true })).toBe("FORBIDDEN");
+    expect(has("docs/secret/s.txt")).toBe(true);
+  });
+
+  it("restore under another name needs read access on the original paths", async () => {
+    await put("docs/secret/s.txt", "top secret");
+    const a = one({ permission: noRead });
+    const { trashed } = await a.ok("rm", { ids: [id("v", "/docs")] });
+    await a.ok("mkdir", { id: root, name: "docs" });
+    expect(await a.fail("restore", { ids: [trashed[0].id] })).toBe("FORBIDDEN");
+    expect(has("docs (2)")).toBe(false);
+  });
+
+  it("every command that creates a file checks the path it creates", async () => {
+    await put("src/config.json", "{}");
+    await put("other.json", "{}");
+    const a = one({ permission: (action, path) => !(action === "write" && path === "/config.json") });
+    expect(await a.fail("mkfile", { id: root, name: "config.json" })).toBe("FORBIDDEN");
+    expect(await a.fail("mkdir", { id: root, name: "config.json" })).toBe("FORBIDDEN");
+    expect(await a.fail("put", { dst: root, name: "config.json", content: "x" })).toBe("FORBIDDEN");
+    expect(await a.fail("rename", { id: id("v", "/other.json"), name: "config.json" })).toBe("FORBIDDEN");
+    expect(await a.fail("paste", { ids: [id("v", "/src/config.json")], dst: root })).toBe("FORBIDDEN");
+    await expect(a.upload(root, "config.json", new Uint8Array(3), 1024)).rejects.toThrow("FORBIDDEN");
+    expect(has("config.json")).toBe(false);
+  });
+
+  it("pasting a folder checks the rules of the destination for its children", async () => {
+    await put("src/app/config.json", "{}");
+    await put("dst/keep.txt");
+    const a = one({ permission: (action, path) => !(action === "write" && path === "/dst/app/config.json") });
+    for (const cut of [false, true]) expect(await a.fail("paste", { ids: [id("v", "/src/app")], dst: id("v", "/dst"), cut })).toBe("FORBIDDEN");
+    expect(has("dst/app")).toBe(false);
+    expect(has("src/app/config.json")).toBe(true);
   });
 });

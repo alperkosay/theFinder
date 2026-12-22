@@ -341,6 +341,46 @@ export class TheFinder {
     if ((await vol.stat(path)).kind === "dir") await visit(path);
   }
 
+  /** Creating an item needs write access on the folder it goes into and on its own path. */
+  private assertCanCreate(vol: Volume, target: VolumePath): void {
+    vol.assertCreatable(target);
+    vol.assertCan("write", dirname(target));
+    vol.assertCan("write", target);
+  }
+
+  /**
+   * Checks everything a rename, move, copy or restore of `stat` to `target` would touch, before
+   * anything is changed: `actions` on every source item, and write access on every path it lands on.
+   * `read` belongs in `actions` even for a move, or a rule on "/docs/secret" could be shaken off by
+   * renaming "/docs". `origin` is the path the source rules apply to (the original one for trash).
+   */
+  private async assertTransfer(from: Volume, stat: DriverStat, actions: Action[], to: Volume, target: VolumePath, origin = stat.path): Promise<void> {
+    this.assertCanCreate(to, target);
+    const across = from !== to;
+    for (const action of actions) from.assertCan(action, origin);
+    if (stat.kind !== "dir" || (!across && !from.options.permission)) return;
+    const base = stat.path === "/" ? 0 : stat.path.length;
+    const visit = async (dir: VolumePath): Promise<void> => {
+      for (const s of await from.driver.list(dir)) {
+        if (across && from.isHiddenPath(s.path)) {
+          // Copies leave hidden items behind; a move would then delete them with the source.
+          if (!actions.includes("delete")) continue;
+          throw new TheFinderError("HIDDEN_ITEMS", "This folder contains hidden files, which cannot be moved to another volume. Copy it instead.");
+        }
+        const rel = s.path.slice(base);
+        for (const action of actions) from.assertCan(action, origin + rel);
+        to.assertCan("write", target + rel);
+        if (across) {
+          // Another volume may have stricter rules.
+          to.assertCreatable(target + rel);
+          if (s.kind === "file") to.assertExtensionAllowed(s.name);
+        }
+        if (s.kind === "dir") await visit(s.path);
+      }
+    };
+    await visit(stat.path);
+  }
+
   // --- navigation ----------------------------------------------------------------------------
 
   private async init(): Promise<InitResult> {
@@ -454,7 +494,7 @@ export class TheFinder {
     await vol.statDir(path);
     const name = vol.validateName(p.name);
     const target = joinPath(path, name);
-    vol.assertCreatable(target);
+    this.assertCanCreate(vol, target);
     if (await vol.driver.stat(target)) throw new TheFinderError("EXISTS", `"${name}" already exists`);
     await vol.driver.mkdir(target);
     return { entry: await this.entryAt(vol, target) };
@@ -467,7 +507,7 @@ export class TheFinder {
     const name = vol.validateName(p.name);
     vol.assertExtensionAllowed(name);
     const target = joinPath(path, name);
-    vol.assertCreatable(target);
+    this.assertCanCreate(vol, target);
     if (await vol.driver.stat(target)) throw new TheFinderError("EXISTS", `"${name}" already exists`);
     const content = typeof p.content === "string" ? p.content : "";
     this.assertWriteSize(vol, encoder.encode(content).byteLength, true);
@@ -484,10 +524,9 @@ export class TheFinder {
     if (name === stat.name) return { entry: vol.entry(stat), removed: [] };
     if (stat.kind === "file") vol.assertExtensionAllowed(name);
     const target = joinPath(dirname(path), name);
-    vol.assertCreatable(target);
+    await this.assertTransfer(vol, stat, ["read", "write"], vol, target);
     const caseOnly = name.toLowerCase() === stat.name.toLowerCase();
     if (!caseOnly && (await vol.driver.stat(target))) throw new TheFinderError("EXISTS", `"${name}" already exists`);
-    await this.assertTree(vol, path, "write");
     await vol.driver.move(path, target);
     changes.push({ type: "moved", from: { volume: vol.id, path }, to: { volume: vol.id, path: target }, kind: stat.kind });
     if (stat.kind === "file") await this.thumbs?.forget(vol, path);
@@ -503,9 +542,9 @@ export class TheFinder {
       vol.assertCan("read", path);
       vol.assertCan("write", dirname(path));
       const stat = await vol.stat(path);
-      await this.assertTree(vol, path, "read");
       const name = await vol.uniqueName(dirname(path), stat.name, stat.kind === "dir");
       const target = joinPath(dirname(path), name);
+      await this.assertTransfer(vol, stat, ["read"], vol, target);
       await vol.driver.copy(path, target);
       added.push(await this.entryAt(vol, target));
     }
@@ -559,7 +598,7 @@ export class TheFinder {
     const removed: string[] = [];
     for (const id of list(p, "ids")) {
       const { vol, tid } = this.trashTarget(id);
-      restored.push(await restoreFromTrash(vol, tid, changes));
+      restored.push(await restoreFromTrash(vol, tid, changes, (source, target, origin) => this.assertTransfer(vol, source, ["read"], vol, target, origin)));
       removed.push(id);
     }
     return { restored, removed };
@@ -622,19 +661,10 @@ export class TheFinder {
         throw new TheFinderError("MOVE_INTO_ITSELF", `"${stat.name}" cannot be placed inside itself`);
       }
       if (stat.kind === "file") dst.vol.assertExtensionAllowed(stat.name);
-      await this.assertTree(src.vol, src.path, cut ? "delete" : "read");
-      if (cut && !sameVolume && stat.kind === "dir") await this.assertAllVisible(src.vol, src.path);
-      if (!sameVolume && stat.kind === "dir") {
-        // Another volume may have stricter rules: check everything before copying anything.
-        for await (const s of this.walk(src.vol, src.path)) {
-          if (s.kind === "file") dst.vol.assertExtensionAllowed(s.name);
-          dst.vol.assertCreatable(joinPath(dst.path, `${stat.name}${s.path.slice(src.path.length)}`));
-        }
-      }
-
       let name = stat.name;
       let displaced: DriverStat | null = null;
       const existing = await dst.vol.driver.stat(joinPath(dst.path, name));
+      const actions: Action[] = cut ? ["read", "delete"] : ["read"];
       if (existing) {
         if (sameFolder || conflict === "rename") {
           name = await dst.vol.uniqueName(dst.path, name, stat.kind === "dir");
@@ -643,9 +673,9 @@ export class TheFinder {
           continue;
         } else if (conflict === "overwrite") {
           // Everything that could refuse the paste is checked before anything is deleted: the new
-          // item must be allowed at that path, and the replaced item must be deletable as a whole
+          // items must be allowed at their paths, and the replaced item must be deletable as a whole
           // (a folder takes its contents with it, like `rm`).
-          dst.vol.assertCreatable(joinPath(dst.path, name));
+          await this.assertTransfer(src.vol, stat, actions, dst.vol, joinPath(dst.path, name));
           dst.vol.assertCan("delete", existing.path);
           await this.assertTree(dst.vol, existing.path, "delete");
           // The replaced file stays in the history of its path.
@@ -658,9 +688,9 @@ export class TheFinder {
         }
       }
       const target = joinPath(dst.path, name);
+      if (!displaced) await this.assertTransfer(src.vol, stat, actions, dst.vol, target);
       const dropped = (s: DriverStat): EntryChange => ({ type: "deleted", volume: dst.vol.id, path: s.path, kind: s.kind });
       try {
-        dst.vol.assertCreatable(target);
         if (sameVolume) await (cut ? src.vol.driver.move(src.path, target) : src.vol.driver.copy(src.path, target));
         else await this.copyAcross(src.vol, src.path, stat, dst.vol, target);
       } catch (e) {
@@ -682,20 +712,6 @@ export class TheFinder {
       added.push(await this.entryAt(dst.vol, target));
     }
     return { added, removed, skipped };
-  }
-
-  /**
-   * Moving to another volume copies what the user can see, then deletes the source. Anything the copy
-   * would leave out (dot files, unreadable items) would be lost, so such a move is refused up front.
-   */
-  private async assertAllVisible(vol: Volume, dir: VolumePath): Promise<void> {
-    for (const s of await vol.driver.list(dir)) {
-      if (vol.isHiddenPath(s.path)) {
-        throw new TheFinderError("HIDDEN_ITEMS", "This folder contains hidden files, which cannot be moved to another volume. Copy it instead.");
-      }
-      vol.assertCan("read", s.path);
-      if (s.kind === "dir") await this.assertAllVisible(vol, s.path);
-    }
   }
 
   /** Copies between two different volumes (e.g. local disk to S3) by streaming every file. */
@@ -748,16 +764,17 @@ export class TheFinder {
       }
       if (vol.isHiddenPath(dir)) throw new TheFinderError("INVALID_NAME", "Hidden folders are not allowed");
       vol.assertCreatable(dir);
-      await vol.mkdirp(dir);
       target = joinPath(dir, name);
       vol.assertCreatable(target);
+      vol.assertCan("write", target);
+      await vol.mkdirp(dir);
       const existing = await vol.driver.stat(target);
       if (existing) {
         if (str(p, "conflict", false) === "overwrite" && existing.kind === "file") {
-          vol.assertCan("write", target);
           await snapshot(vol, existing, "upload");
         } else {
           target = joinPath(dir, await vol.uniqueName(dir, name, false));
+          vol.assertCan("write", target);
         }
       }
     } else {
@@ -932,7 +949,7 @@ export class TheFinder {
       dst.vol.assertExtensionAllowed(requested);
       const name = await dst.vol.uniqueName(dst.path, requested, false);
       const target = joinPath(dst.path, name);
-      dst.vol.assertCreatable(target);
+      this.assertCanCreate(dst.vol, target);
       this.assertWriteSize(dst.vol, data.byteLength, !blob);
       await dst.vol.driver.write(target, data);
       return { entry: await this.entryAt(dst.vol, target), created: true };
@@ -973,7 +990,7 @@ export class TheFinder {
     const requested = str(p, "name", false) || (stats.length === 1 ? `${stats[0]!.name}.zip` : "Archive.zip");
     const name = await vol.uniqueName(dir, vol.validateName(requested.endsWith(".zip") ? requested : `${requested}.zip`), false);
     const target = joinPath(dir, name);
-    vol.assertCreatable(target);
+    this.assertCanCreate(vol, target);
 
     const walk = (path: VolumePath) => this.walk(vol, path);
     async function* sources(): AsyncGenerator<ZipSource> {
@@ -1010,9 +1027,14 @@ export class TheFinder {
 
     const folderName = await vol.uniqueName(dir, stat.name.replace(/\.zip$/i, "") || "archive", true);
     const root = joinPath(dir, folderName);
-    vol.assertCreatable(root);
+    this.assertCanCreate(vol, root);
     await vol.driver.mkdir(root);
 
+    // Folders on the way are created too, so each of them must be writable as well.
+    const writable = (path: VolumePath): boolean => {
+      for (let cur = path; cur !== root; cur = dirname(cur)) if (!vol.can("write", cur)) return false;
+      return true;
+    };
     let written = 0;
     let skipped = 0;
     for (const e of entries) {
@@ -1027,7 +1049,7 @@ export class TheFinder {
       }
       if (rel === "/" || rel.startsWith("/__MACOSX") || rel.endsWith("/.DS_Store")) continue;
       const out = root + rel;
-      if (vol.isHiddenPath(out) || !vol.can("write", out)) {
+      if (vol.isHiddenPath(out) || !writable(out)) {
         skipped++;
         continue;
       }
@@ -1264,13 +1286,13 @@ export class TheFinder {
     const existing = await vol.driver.stat(target);
     let replaced = false;
     if (existing && o.replaceExisting && existing.kind === "file") {
-      vol.assertCan("write", target);
+      this.assertCanCreate(vol, target);
       await snapshot(vol, existing, "optimize");
       replaced = true;
     } else if (existing) {
       target = joinPath(dir, await vol.uniqueName(dir, wanted, false));
     }
-    vol.assertCreatable(target);
+    this.assertCanCreate(vol, target);
     await vol.driver.write(target, out.data);
     if (replaced) {
       changes.push({ type: "replaced", volume: vol.id, path: target });
