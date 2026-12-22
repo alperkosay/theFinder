@@ -157,15 +157,18 @@ export class S3Driver implements StorageDriver {
     const code = value(text, "Code") ?? String(res.status);
     const message = value(text, "Message") ?? res.statusText;
     if (res.status === 404 || code === "NoSuchKey") return new TheFinderError("NOT_FOUND", "File not found");
-    if (res.status === 403) return new TheFinderError("FORBIDDEN", `S3 denied the request: ${message}`);
-    return new TheFinderError("STORAGE", `S3 error ${code}: ${message}`);
+    // The message can name the account, the IAM user and the bucket: it belongs in the server log.
+    console.error("[thefinder] S3 error", res.status, code, message);
+    if (res.status === 403) return new TheFinderError("FORBIDDEN", "The storage denied the request");
+    return new TheFinderError("STORAGE", "The storage could not complete the request");
   }
 
   /** Some S3 operations (CopyObject, CompleteMultipartUpload) report errors inside a 200 body. */
   private async checkedXml(res: Response): Promise<string> {
     const text = await res.text();
     if (/<Error>/.test(text)) {
-      throw new TheFinderError("STORAGE", `S3 error ${value(text, "Code")}: ${value(text, "Message")}`);
+      console.error("[thefinder] S3 error", value(text, "Code"), value(text, "Message"));
+      throw new TheFinderError("STORAGE", "The storage could not complete the request");
     }
     return text;
   }

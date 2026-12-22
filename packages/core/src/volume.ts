@@ -70,8 +70,10 @@ export class Volume {
   assertExtensionAllowed(name: string): void {
     const ext = extname(name);
     const { allowExtensions, denyExtensions } = this.options;
-    if (denyExtensions?.length && denyExtensions.includes(ext)) {
-      throw new TheFinderError("EXTENSION_DENIED", `".${ext}" files are not allowed`);
+    // ".php" and ".htaccess" have no extension by name, but web servers may treat them as if they had.
+    const denied = ext || (name.startsWith(".") ? name.slice(1).toLowerCase() : "");
+    if (denyExtensions?.length && denyExtensions.includes(denied)) {
+      throw new TheFinderError("EXTENSION_DENIED", `".${denied}" files are not allowed`);
     }
     if (allowExtensions?.length && !allowExtensions.includes(ext)) {
       throw new TheFinderError("EXTENSION_DENIED", ext ? `".${ext}" files are not allowed` : "Files without an extension are not allowed");

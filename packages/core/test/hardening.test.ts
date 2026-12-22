@@ -3,8 +3,9 @@ import { existsSync } from "node:fs";
 import { mkdir, readdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import sharp from "sharp";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { localDriver } from "../src/drivers/local";
+import { s3Driver } from "../src/drivers/s3";
 import { createTheFinder, type TheFinder, type TheFinderOptions, type VolumeOptions } from "../src/index";
 import { sharpImages, sharpThumbnailer } from "../src/sharp";
 import { api, id, tempDir } from "./helpers";
@@ -188,5 +189,24 @@ describe("image decoders", () => {
     for (const format of ["jpeg", "png", "webp", "gif", "avif", "tiff"] as const) {
       expect((await sharpThumbnailer().generate(await image.clone().toFormat(format).toBuffer(), 128)).length).toBeGreaterThan(0);
     }
+  });
+});
+
+describe("smaller leaks", () => {
+  it("denyExtensions covers dot files named like the extension", async () => {
+    const a = one({ showHidden: true, denyExtensions: ["php", "htaccess"] });
+    for (const name of [".php", ".HTACCESS", "a.php"]) expect(await a.fail("mkfile", { id: root, name })).toBe("EXTENSION_DENIED");
+    await a.ok("mkfile", { id: root, name: ".gitignore" });
+  });
+
+  it("S3 error details stay on the server", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const denied = async () => new Response("<Error><Code>AccessDenied</Code><Message>arn:aws:iam::123456789012:user/bob</Message></Error>", { status: 403 });
+    const driver = s3Driver({ bucket: "b", accessKeyId: "k", secretAccessKey: "s", fetch: denied as typeof fetch });
+    const { body } = await api(createTheFinder({ volumes: [{ id: "v", driver }] })).post("ls", { id: root });
+    expect(body.error.code).toBe("FORBIDDEN");
+    expect(JSON.stringify(body)).not.toContain("123456789012");
+    expect(log.mock.calls.flat().join(" ")).toContain("123456789012");
+    log.mockRestore();
   });
 });
