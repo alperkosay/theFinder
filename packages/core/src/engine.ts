@@ -623,6 +623,7 @@ export class TheFinder {
       }
       if (stat.kind === "file") dst.vol.assertExtensionAllowed(stat.name);
       await this.assertTree(src.vol, src.path, cut ? "delete" : "read");
+      if (cut && !sameVolume && stat.kind === "dir") await this.assertAllVisible(src.vol, src.path);
       if (!sameVolume && stat.kind === "dir") {
         // Another volume may have stricter rules: check everything before copying anything.
         for await (const s of this.walk(src.vol, src.path)) {
@@ -681,6 +682,20 @@ export class TheFinder {
       added.push(await this.entryAt(dst.vol, target));
     }
     return { added, removed, skipped };
+  }
+
+  /**
+   * Moving to another volume copies what the user can see, then deletes the source. Anything the copy
+   * would leave out (dot files, unreadable items) would be lost, so such a move is refused up front.
+   */
+  private async assertAllVisible(vol: Volume, dir: VolumePath): Promise<void> {
+    for (const s of await vol.driver.list(dir)) {
+      if (vol.isHiddenPath(s.path)) {
+        throw new TheFinderError("HIDDEN_ITEMS", "This folder contains hidden files, which cannot be moved to another volume. Copy it instead.");
+      }
+      vol.assertCan("read", s.path);
+      if (s.kind === "dir") await this.assertAllVisible(vol, s.path);
+    }
   }
 
   /** Copies between two different volumes (e.g. local disk to S3) by streaming every file. */
