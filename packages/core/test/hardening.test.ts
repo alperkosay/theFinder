@@ -312,3 +312,23 @@ describe("scans", () => {
     expect(crc32(data.subarray(5000), crc32(data.subarray(0, 5000)))).toBe(crc32Table(data));
   });
 });
+
+describe("images without a thumbnail", () => {
+  it("do not send a large original, and are not tried again until they change", async () => {
+    const generate = vi.fn(async () => {
+      throw new Error("corrupt");
+    });
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const finder = createTheFinder({
+      volumes: [{ id: "v", driver: localDriver({ root: dir }) }],
+      thumbnails: { generator: { extensions: ["jpg"], generate }, maxInputSize: 3 * 1024 * 1024 },
+    });
+    await writeFile(join(dir, "big.jpg"), new Uint8Array(2 * 1024 * 1024));
+    await writeFile(join(dir, "huge.jpg"), new Uint8Array(4 * 1024 * 1024));
+    await writeFile(join(dir, "small.jpg"), new Uint8Array(10));
+    const thumb = async (name: string) => (await api(finder).get({ cmd: "thumb", id: id("v", `/${name}`), size: "128" })).status;
+    expect([await thumb("big.jpg"), await thumb("big.jpg"), await thumb("huge.jpg"), await thumb("small.jpg")]).toEqual([400, 400, 413, 200]);
+    expect(generate).toHaveBeenCalledTimes(2);
+    vi.restoreAllMocks();
+  });
+});

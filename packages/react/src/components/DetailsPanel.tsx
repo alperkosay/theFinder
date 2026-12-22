@@ -5,6 +5,7 @@ import { TRASH_ID } from "../store";
 import { categoryOf, formatFullDate, formatSize, kindLabel, locationOf } from "../format";
 import { FileIcon, FolderIcon, Icon, Spinner } from "../icons";
 
+/** Loads the original image, so it waits a moment and gives up when the user moves on to the next one. */
 function useImageSize(src: string | null) {
   const [dims, setDims] = useState<{ w: number; h: number } | null>(null);
   useEffect(() => {
@@ -12,9 +13,11 @@ function useImageSize(src: string | null) {
     if (!src) return;
     const img = new Image();
     img.onload = () => setDims({ w: img.naturalWidth, h: img.naturalHeight });
-    img.src = src;
+    const timer = setTimeout(() => (img.src = src), 250);
     return () => {
+      clearTimeout(timer);
       img.onload = null;
+      img.src = ""; // stops the download
     };
   }, [src]);
   return dims;

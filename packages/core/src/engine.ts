@@ -42,6 +42,8 @@ import { createZipStream, type ZipSource } from "./zip/writer";
 /** Package version, inlined at build time so it follows releases. */
 export const VERSION: string = version;
 const MiB = 1024 * 1024;
+/** Largest original sent in place of a thumbnail that could not be made. */
+const MAX_THUMB_FALLBACK = MiB;
 
 type Params = Record<string, unknown>;
 type Target = { vol: Volume; path: VolumePath };
@@ -872,7 +874,9 @@ export class TheFinder {
 
   /**
    * Small preview of an image, generated on first use and cached. Falls back to the original file
-   * when thumbnails are disabled, the format is not supported or generation fails.
+   * when thumbnails are disabled or the format is not supported. When this one image cannot be
+   * turned into a thumbnail only a small original is sent instead: the UI shows an icon for the rest,
+   * rather than loading a huge photo into a tile.
    */
   private async thumb(p: Params, request: Request): Promise<Response> {
     const { vol, path } = this.target(p.id);
@@ -886,6 +890,8 @@ export class TheFinder {
       thumb = await this.thumbs.get(vol, stat, size);
     } catch (e) {
       if (!isTheFinderError(e)) console.warn("[thefinder] thumbnail failed:", stat.path, (e as Error)?.message ?? e);
+      const unavailable = isTheFinderError(e) && e.code === "UNSUPPORTED";
+      if (!unavailable && stat.size > MAX_THUMB_FALLBACK) throw isTheFinderError(e) ? e : new TheFinderError("INVALID_IMAGE", "This image has no thumbnail");
       return this.file({ id: p.id }, request);
     }
     return serveFile({
@@ -1211,9 +1217,12 @@ export class TheFinder {
 
   // --- images --------------------------------------------------------------------------------
 
-  /** Image encoding is CPU heavy: at most two run at the same time, the rest wait in line. */
+  /**
+   * Image encoding is CPU heavy and holds whole images in memory: one runs at a time, the rest wait
+   * in line, so a big batch does not starve whatever else the machine is doing.
+   */
   private async imageSlot<T>(fn: () => Promise<T>): Promise<T> {
-    if (this.imageJobs >= 2) await new Promise<void>((resolve) => this.imageQueue.push(resolve));
+    if (this.imageJobs >= 1) await new Promise<void>((resolve) => this.imageQueue.push(resolve));
     this.imageJobs++;
     try {
       return await fn();
@@ -1303,8 +1312,10 @@ export class TheFinder {
     const maxSize = this.options.maxImageSize ?? 60 * MiB;
     if (stat.size > maxSize) throw new TheFinderError("TOO_LARGE", "Image is too large to process");
 
-    const input = await readAll(await vol.driver.read(path), maxSize);
-    const out = await this.imageSlot(() => images.transform(input, { format, width: o.width, height: o.height, quality: o.quality }));
+    const out = await this.imageSlot(async () => {
+      const input = await readAll(await vol.driver.read(path), maxSize);
+      return images.transform(input, { format, width: o.width, height: o.height, quality: o.quality });
+    });
     Object.assign(result, { after: out.data.byteLength, width: out.width, height: out.height });
     if (o.skipLarger && out.data.byteLength >= stat.size) return { ...result, skipped: "larger" };
     // A preview of the outcome (sizes for the bulk dialog): nothing is written.

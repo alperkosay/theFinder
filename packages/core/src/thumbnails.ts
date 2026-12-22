@@ -1,4 +1,4 @@
-import { TheFinderError } from "./errors";
+import { TheFinderError, isTheFinderError } from "./errors";
 import { sha1Hex } from "./id";
 import { dirname, extname } from "./path";
 import { readAll } from "./stream";
@@ -27,6 +27,8 @@ export class ThumbnailService {
   private running = 0;
   private readonly queue: (() => void)[] = [];
   private readonly inflight = new Map<string, Promise<DriverStat>>();
+  /** Images the generator could not read, by path, with the mtime that failed: not worth another try. */
+  private readonly broken = new Map<string, number>();
 
   constructor(private readonly options: ThumbnailOptions) {
     this.sizes = [...(options.sizes?.length ? options.sizes : DEFAULT_SIZES)].sort((a, b) => a - b);
@@ -66,14 +68,21 @@ export class ThumbnailService {
     const cached = await vol.driver.stat(path);
     if (cached && cached.mtime >= source.mtime) return cached;
 
+    const id = `${vol.id}:${source.path}`;
+    if (this.broken.get(id) === source.mtime) throw new TheFinderError("INVALID_IMAGE", "This image has no thumbnail");
+    if (source.size > this.maxInputSize) throw new TheFinderError("TOO_LARGE", "Image is too large for a thumbnail");
+
     const key = `${vol.id}:${path}`;
     const pending = this.inflight.get(key);
     if (pending) return pending;
 
     const job = this.limit(async () => {
-      if (source.size > this.maxInputSize) throw new TheFinderError("TOO_LARGE", "Image is too large for a thumbnail");
       const input = await readAll(await vol.driver.read(source.path), this.maxInputSize);
-      const output = await this.options.generator.generate(input, size);
+      const output = await this.options.generator.generate(input, size).catch((e) => {
+        // UNSUPPORTED means there is no working generator at all, which says nothing about the image.
+        if (!isTheFinderError(e) || e.code !== "UNSUPPORTED") this.remember(id, source.mtime);
+        throw e;
+      });
       await vol.mkdirp(dirname(path));
       await vol.driver.write(path, output);
       const stat = await vol.driver.stat(path);
@@ -82,6 +91,11 @@ export class ThumbnailService {
     }).finally(() => this.inflight.delete(key));
     this.inflight.set(key, job);
     return job;
+  }
+
+  private remember(id: string, mtime: number): void {
+    if (this.broken.size >= 1000) this.broken.delete(this.broken.keys().next().value!);
+    this.broken.set(id, mtime);
   }
 
   /** Best-effort removal of the cached thumbnails of a file that was deleted, moved or renamed. */

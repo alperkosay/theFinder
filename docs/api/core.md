@@ -254,7 +254,7 @@ createTheFinder({ volumes, thumbnails: { generator: sharpThumbnailer(), sizes: [
 |---|---|---|---|
 | `generator` | `Thumbnailer` | — | Required |
 | `sizes` | `number[]` | `[128, 256, 512]` | Allowed sizes; requests are rounded to the nearest one |
-| `maxInputSize` | `number` | 40 MiB | Larger files are not thumbnailed; the original is sent |
+| `maxInputSize` | `number` | 40 MiB | Larger files are not thumbnailed; the UI shows an icon for them |
 | `concurrency` | `number` | 2 | Maximum number of generations at the same time |
 
 Thumbnails are kept in the volume's `.tf-thumbs/` folder. They are regenerated when the source changes and cleaned up when the file is deleted, moved or renamed.

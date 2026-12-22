@@ -285,7 +285,7 @@ export interface ThumbnailOptions {
   generator: Thumbnailer;
   /** Allowed sizes in px; requests snap to the nearest one. Default: [128, 256, 512]. */
   sizes?: number[];
-  /** Larger source files are not thumbnailed (served as-is). Default: 40 MiB. */
+  /** Larger source files are not thumbnailed; the UI shows an icon for them. Default: 40 MiB. */
   maxInputSize?: number;
   /** Max thumbnails generated at the same time. Default: 2. */
   concurrency?: number;

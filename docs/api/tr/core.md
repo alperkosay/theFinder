@@ -254,7 +254,7 @@ createTheFinder({ volumes, thumbnails: { generator: sharpThumbnailer(), sizes: [
 |---|---|---|---|
 | `generator` | `Thumbnailer` | — | Zorunlu |
 | `sizes` | `number[]` | `[128, 256, 512]` | İzin verilen boyutlar; istekler en yakınına yuvarlanır |
-| `maxInputSize` | `number` | 40 MiB | Daha büyük dosyalar küçük resme çevrilmez, orijinal gönderilir |
+| `maxInputSize` | `number` | 40 MiB | Daha büyük dosyalar küçük resme çevrilmez, arayüz simge gösterir |
 | `concurrency` | `number` | 2 | Aynı anda en fazla kaç üretim yapılacağı |
 
 Küçük resimler volume'ün `.tf-thumbs/` klasöründe tutulur. Kaynak değişince yeniden üretilir; dosya silinince, taşınınca ya da adı değişince temizlenir.
