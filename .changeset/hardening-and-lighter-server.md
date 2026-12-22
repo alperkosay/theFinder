@@ -22,3 +22,15 @@ Lighter on the server and the browser:
 - ZIP checksums use the native implementation when there is one.
 - An image that cannot be turned into a thumbnail is not sent in full size any more, and is not tried again until it changes. Bulk image processing handles one image at a time.
 - Uploading thousands of files no longer slows down the page, and the details panel stops loading images the user has moved past.
+
+**Upgrading** (check each line against your project; no code change is needed when none applies):
+
+- `sharp` installed: run `npm i sharp@^0.35.5`. Older versions no longer satisfy the peer range.
+- `permission` callback: it is now also called with `"write"` for the path being created (`/docs/new.txt`, not only `/docs`), and with `"read"` for every item inside a folder that is renamed, moved or restored. Rules that allow `write` on a folder but not on its children now block creating files there.
+- Code that handles API error codes: add `HIDDEN_ITEMS` (409, from `paste` with `cut` between volumes). Copy the folder instead.
+- Code that calls `cmd=thumb` directly: it can answer 400 or 413 for an image over 1 MiB that has no thumbnail. Show an icon on `<img onError>`; the React UI already does.
+- Archives with more than 50 000 entries: raise `maxExtractEntries`.
+- Code that parses S3 error messages from API responses: the details are only in the server log now.
+- Custom `StorageDriver`: nothing is required. Optional additions are `remove(path, kind?)`, `search(path, match, limit, options?)` with `maxScanned`, `exclude`, `signal` and `onTruncated`, and `UploadChunk.overwrite` (when `false`, throw `EXISTS` on the last chunk instead of replacing a file).
+- Private files under `/uploads`: `authorize` and `permission` never applied to `createUploadsRoute` and `createFileServer`. Pass them their own `authorize`.
+- Small or shared server, recommended: set `maxRequestSize` (at least `chunkSize` plus 1 MiB; larger if big images are saved from the editor), `maxExtractSize`, `maxUploadSize` per volume and `thumbnails.concurrency: 1`.
