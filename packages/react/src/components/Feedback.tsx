@@ -33,12 +33,21 @@ export function Toasts() {
   );
 }
 
+/** Rows shown at once; a folder of thousands of files would otherwise fill the page with them. */
+const MAX_UPLOAD_ROWS = 200;
+const ROW_ORDER: Record<string, number> = { uploading: 0, error: 1, queued: 2, cancelled: 3, done: 4 };
+
 export function UploadPanel({ onClose }: { onClose: () => void }) {
   const { store, t, locale } = useFinder();
   const uploads = useStore((s) => s.uploads);
   const ref = useRef<HTMLDivElement>(null);
   useDismiss(ref, onClose, true, ".tf-upload-pill");
   const finished = uploads.some((u) => u.status !== "queued" && u.status !== "uploading");
+
+  const newest = [...uploads].reverse();
+  const hidden = newest.length - MAX_UPLOAD_ROWS;
+  // With too many rows, the ones that need attention come first.
+  const rows = hidden > 0 ? newest.sort((a, b) => ROW_ORDER[a.status]! - ROW_ORDER[b.status]!).slice(0, MAX_UPLOAD_ROWS) : newest;
 
   return (
     <div ref={ref} className="tf-uploads" role="dialog" aria-label={t("uploads")}>
@@ -51,7 +60,7 @@ export function UploadPanel({ onClose }: { onClose: () => void }) {
         )}
       </div>
       <ul className="tf-uploads-list">
-        {[...uploads].reverse().map((u) => {
+        {rows.map((u) => {
           const pct = u.size ? Math.round((u.loaded / u.size) * 100) : u.status === "done" ? 100 : 0;
           return (
             <li key={u.id} className={cx("tf-upload", `is-${u.status}`)}>
@@ -92,6 +101,7 @@ export function UploadPanel({ onClose }: { onClose: () => void }) {
             </li>
           );
         })}
+        {hidden > 0 && <li className="tf-upload tf-dim">{t("uploadsMore", { n: hidden })}</li>}
       </ul>
     </div>
   );

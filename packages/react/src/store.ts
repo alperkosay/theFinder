@@ -160,6 +160,11 @@ export class FinderStore {
   /** Folder sizes worked out so far, by the ids asked for. Any change to the files drops them. */
   private sizes = new Map<string, SizeResult>();
   /** The latest upload batch and what of it has been selected so far. */
+  private uploadQueue: UploadItem[] = [];
+  private uploadsActive = 0;
+  private uploadPatches = new Map<number, Partial<UploadItem>>();
+  private uploadsLanded: { entry: Entry; batch: number }[] = [];
+  private uploadTimer: ReturnType<typeof setTimeout> | null = null;
   private uploadPick: { batch: number; dst: string; ids: string[] } | null = null;
 
   constructor(readonly options: StoreOptions) {
@@ -442,10 +447,29 @@ export class FinderStore {
       const listings = { ...s.listings };
       const tree = { ...s.tree };
       const entries = this.merge(list);
+      // One copy and one lookup table per folder, however many entries go into it.
+      const append = (map: Record<string, string[]>, items: Entry[]) => {
+        const seen = new Map<string, Set<string>>();
+        for (const e of items) {
+          const ids = e.parent ? map[e.parent] : undefined;
+          if (!e.parent || !ids) continue;
+          let known = seen.get(e.parent);
+          if (!known) {
+            seen.set(e.parent, (known = new Set(ids)));
+            map[e.parent] = [...ids];
+          }
+          if (known.has(e.id)) continue;
+          known.add(e.id);
+          map[e.parent]!.push(e.id);
+        }
+      };
+      append(listings, list);
+      append(
+        tree,
+        list.filter((e) => e.kind === "dir"),
+      );
       for (const e of list) {
         if (!e.parent) continue;
-        if (listings[e.parent] && !listings[e.parent]!.includes(e.id)) listings[e.parent] = [...listings[e.parent]!, e.id];
-        if (e.kind === "dir" && tree[e.parent] && !tree[e.parent]!.includes(e.id)) tree[e.parent] = [...tree[e.parent]!, e.id];
         if (e.kind === "dir" && entries[e.parent]) entries[e.parent] = { ...entries[e.parent]!, hasDirs: true };
       }
       return { entries, listings, tree };
@@ -1138,21 +1162,45 @@ export class FinderStore {
       file,
     }));
     this.set((s) => ({ uploads: [...s.uploads, ...items] }));
+    this.uploadQueue.push(...items);
     this.pump();
   }
 
+  /**
+   * Upload progress is collected and shown a few times per second: with thousands of small files,
+   * an update of the whole list for every step of every file would keep the browser busy.
+   */
+
   private patchUpload(id: number, patch: Partial<UploadItem>) {
-    this.set((s) => ({ uploads: s.uploads.map((u) => (u.id === id ? { ...u, ...patch } : u)) }));
+    this.uploadPatches.set(id, { ...this.uploadPatches.get(id), ...patch });
+    this.uploadTimer ??= setTimeout(() => this.flushUploads(), 80);
+  }
+
+  private flushUploads() {
+    if (this.uploadTimer) clearTimeout(this.uploadTimer);
+    this.uploadTimer = null;
+    const patches = this.uploadPatches;
+    const landed = this.uploadsLanded;
+    this.uploadPatches = new Map();
+    this.uploadsLanded = [];
+    if (patches.size) this.set((s) => ({ uploads: s.uploads.map((u) => (patches.has(u.id) ? { ...u, ...patches.get(u.id) } : u)) }));
+    if (!landed.length) return;
+    this.addLocal(landed.map((l) => l.entry));
+    for (const batch of new Set(landed.map((l) => l.batch))) {
+      this.pickUploaded(
+        batch,
+        landed.filter((l) => l.batch === batch).map((l) => l.entry.id),
+      );
+    }
   }
 
   private pump() {
-    const active = this.state.uploads.filter((u) => u.status === "uploading").length;
-    const queued = this.state.uploads.filter((u) => u.status === "queued").slice(0, MAX_PARALLEL_UPLOADS - active);
-    for (const item of queued) void this.runUpload(item);
+    while (this.uploadsActive < MAX_PARALLEL_UPLOADS && this.uploadQueue.length) void this.runUpload(this.uploadQueue.shift()!);
   }
 
   private async runUpload(item: UploadItem) {
     const controller = new AbortController();
+    this.uploadsActive++;
     this.patchUpload(item.id, { status: "uploading", controller });
     let lastPaint = 0;
     try {
@@ -1168,18 +1216,16 @@ export class FinderStore {
         },
       });
       this.patchUpload(item.id, { status: "done", loaded: item.size, controller: undefined });
-      if (!item.relativePath) {
-        this.addLocal([entry]);
-        this.pickUploaded(item.batch, [entry.id]);
-      }
+      if (!item.relativePath) this.uploadsLanded.push({ entry, batch: item.batch });
       this.changed({ type: "upload", entries: [entry] });
     } catch (e) {
       const cancelled = e instanceof ApiError && e.code === "ABORTED";
       this.patchUpload(item.id, { status: cancelled ? "cancelled" : "error", error: cancelled ? undefined : this.errorMessage(e), controller: undefined });
     }
+    this.uploadsActive--;
     this.pump();
-    const busy = this.state.uploads.some((u) => u.status === "queued" || u.status === "uploading");
-    if (!busy) {
+    if (!this.uploadsActive) {
+      this.flushUploads();
       // Folder uploads create intermediate folders: refresh what's on screen once everything landed.
       await this.revalidate([this.state.cwd, ...new Set(this.state.uploads.map((u) => u.dst))]);
       this.pickUploadedFolders();
@@ -1195,7 +1241,8 @@ export class FinderStore {
       this.uploadPick = null;
       return;
     }
-    const add = ids.filter((id) => !pick.ids.includes(id));
+    const picked = new Set(pick.ids);
+    const add = ids.filter((id) => !picked.has(id));
     if (!add.length) return;
     pick.ids = [...pick.ids, ...add];
     this.set({ selection: pick.ids, anchor: pick.ids[0] ?? null, focus: add[add.length - 1] ?? null });
@@ -1214,18 +1261,28 @@ export class FinderStore {
   }
 
   cancelUpload(id: number) {
+    this.flushUploads();
     const item = this.state.uploads.find((u) => u.id === id);
     if (!item) return;
     if (item.status === "uploading") item.controller?.abort();
-    else if (item.status === "queued") this.patchUpload(id, { status: "cancelled" });
+    else if (item.status === "queued") {
+      this.uploadQueue = this.uploadQueue.filter((u) => u.id !== id);
+      this.patchUpload(id, { status: "cancelled" });
+      this.flushUploads();
+    }
   }
 
   retryUpload(id: number) {
+    this.flushUploads();
+    const item = this.state.uploads.find((u) => u.id === id);
+    if (!item || (item.status !== "error" && item.status !== "cancelled")) return;
     this.patchUpload(id, { status: "queued", loaded: 0, error: undefined });
+    this.uploadQueue.push(item);
     this.pump();
   }
 
   clearFinishedUploads() {
+    this.flushUploads();
     this.set((s) => ({ uploads: s.uploads.filter((u) => u.status === "queued" || u.status === "uploading") }));
   }
 
