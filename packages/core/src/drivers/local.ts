@@ -347,7 +347,13 @@ export class LocalDriver implements StorageDriver {
         await fs.rm(tmp, { force: true });
         throw new TheFinderError("BAD_REQUEST", `Upload incomplete: received ${size} of ${chunk.size} bytes`);
       }
-      await replaceFile(tmp, dst);
+      try {
+        await (chunk.overwrite === false ? placeNew(tmp, dst) : replaceFile(tmp, dst));
+      } catch (e) {
+        // The engine tries again under another name; without a session it sends the data again too.
+        if (!chunk.session) await fs.rm(tmp, { force: true });
+        throw e;
+      }
     }
     return { session, done };
   }
@@ -389,6 +395,22 @@ async function replaceFile(tmp: string, dst: string): Promise<void> {
       await fs.rm(tmp, { force: true });
       return;
     }
+  }
+}
+
+/** Puts `tmp` at `dst` unless something is there: an empty file claims the name first, atomically. */
+async function placeNew(tmp: string, dst: string): Promise<void> {
+  try {
+    await (await fs.open(dst, "wx")).close();
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "EEXIST") throw new TheFinderError("EXISTS", "Target already exists");
+    throw e;
+  }
+  try {
+    await replaceFile(tmp, dst);
+  } catch (e) {
+    await fs.rm(dst, { force: true });
+    throw e;
   }
 }
 

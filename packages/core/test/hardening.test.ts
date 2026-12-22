@@ -156,3 +156,19 @@ describe("small requests cannot use up the server", () => {
     expect(has("lie")).toBe(false);
   });
 });
+
+describe("uploads with the same name at the same time", () => {
+  it("are all kept, small and chunked ones", async () => {
+    const a = one();
+    for (const [name, length] of [
+      ["small.txt", 5],
+      ["large.txt", 50],
+    ] as const) {
+      const contents = ["a", "b", "c", "d"].map((c) => c.repeat(length));
+      await Promise.all(contents.map((c) => a.upload(root, name, new TextEncoder().encode(c), 10)));
+      const files = (await readdir(dir)).filter((n) => n.startsWith(name.slice(0, 5)));
+      expect((await Promise.all(files.map((n) => readFile(join(dir, n), "utf8")))).sort()).toEqual(contents);
+    }
+    expect((await readdir(dir)).filter((n) => n.startsWith("."))).toEqual([]);
+  });
+});

@@ -34,6 +34,11 @@ export interface UploadChunk {
   /** Byte offset of this chunk in the file. */
   offset: number;
   data: Uint8Array;
+  /**
+   * False when the upload must not replace a file that appeared at `path` in the meantime: throw
+   * `EXISTS` on the last chunk to be called again with another name in the same folder.
+   */
+  overwrite?: boolean;
 }
 
 export interface UploadChunkResult {

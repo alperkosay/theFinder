@@ -421,6 +421,11 @@ export class S3Driver implements StorageDriver {
         await this.abortUpload(chunk.path, uploadId);
         throw new TheFinderError("BAD_REQUEST", `Upload incomplete: received ${received} of ${chunk.size} bytes`);
       }
+      // Parts belong to one key, so the upload cannot be finished under another name.
+      if (chunk.overwrite === false && (await this.stat(chunk.path))) {
+        await this.abortUpload(chunk.path, uploadId);
+        throw new TheFinderError("STORAGE", "Another file with this name was added during the upload. Please upload again.");
+      }
       await this.completeMultipart(key, uploadId, parts);
     }
     return { session: uploadId, done };

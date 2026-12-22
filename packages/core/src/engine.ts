@@ -17,6 +17,7 @@ import type {
   ImageProcessor,
   InitResult,
   TransformResult,
+  UploadChunkResult,
   VolumePath,
 } from "./types";
 import { THUMBS_ROOT, ThumbnailService } from "./thumbnails";
@@ -748,6 +749,7 @@ export class TheFinder {
 
     let target: VolumePath;
     let driverSession: string | undefined;
+    let overwrite = false;
     const token = str(p, "session", false);
 
     if (!token) {
@@ -771,14 +773,14 @@ export class TheFinder {
       const existing = await vol.driver.stat(target);
       if (existing) {
         if (str(p, "conflict", false) === "overwrite" && existing.kind === "file") {
-          await snapshot(vol, existing, "upload");
+          overwrite = true;
         } else {
           target = joinPath(dir, await vol.uniqueName(dir, name, false));
           vol.assertCan("write", target);
         }
       }
     } else {
-      let session: { p?: unknown; s?: unknown };
+      let session: { p?: unknown; s?: unknown; o?: unknown };
       try {
         session = JSON.parse(new TextDecoder().decode(base64UrlDecode(token)));
       } catch {
@@ -786,6 +788,7 @@ export class TheFinder {
       }
       target = normalizePath(String(session.p ?? ""));
       driverSession = typeof session.s === "string" ? session.s : undefined;
+      overwrite = session.o === 1;
       // The session is client-held: re-check everything a first chunk would have checked.
       if (target === dst.path || !isInside(dst.path, target) || !driverSession) throw new TheFinderError("BAD_REQUEST", "Invalid upload session");
       for (const segment of target.slice(dst.path.length).split("/").filter(Boolean)) vol.validateName(segment);
@@ -795,18 +798,26 @@ export class TheFinder {
     }
 
     // Drivers only put the file in place on the last chunk, so whatever is there now gets replaced.
-    const watched = !!this.options.onEntriesChanged && index === total - 1;
-    const replacing = watched && (await vol.driver.stat(target))?.kind === "file";
-    const result = await vol.driver.uploadChunk({
-      path: target,
-      session: driverSession,
-      index,
-      total,
-      size,
-      offset,
-      data: new Uint8Array(await chunk.arrayBuffer()),
-    });
-    const session = base64UrlEncode(encoder.encode(JSON.stringify({ p: target, s: result.session })));
+    const last = index === total - 1;
+    const existing = last && overwrite ? await vol.driver.stat(target) : null;
+    const replacing = existing?.kind === "file";
+    if (replacing) await snapshot(vol, existing, "upload");
+    const data = new Uint8Array(await chunk.arrayBuffer());
+    const wanted = basename(target);
+    let result: UploadChunkResult;
+    for (let attempt = 1; ; attempt++) {
+      try {
+        result = await vol.driver.uploadChunk({ path: target, session: driverSession, index, total, size, offset, data, overwrite });
+        break;
+      } catch (e) {
+        // Another upload took the name since it was picked: both files are kept.
+        if (!last || overwrite || attempt >= 10 || !isTheFinderError(e) || e.code !== "EXISTS") throw e;
+        const dir = dirname(target);
+        target = joinPath(dir, await vol.uniqueName(dir, wanted, false));
+        vol.assertCan("write", target);
+      }
+    }
+    const session = base64UrlEncode(encoder.encode(JSON.stringify({ p: target, s: result.session, ...(overwrite && { o: 1 }) })));
     if (!result.done) return { done: false, session };
     if (replacing) changes.push({ type: "replaced", volume: vol.id, path: target });
     return { done: true, session, entry: await this.entryAt(vol, target) };
