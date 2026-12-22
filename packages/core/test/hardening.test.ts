@@ -2,9 +2,11 @@
 import { existsSync } from "node:fs";
 import { mkdir, readdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import sharp from "sharp";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { localDriver } from "../src/drivers/local";
 import { createTheFinder, type TheFinder, type TheFinderOptions, type VolumeOptions } from "../src/index";
+import { sharpImages, sharpThumbnailer } from "../src/sharp";
 import { api, id, tempDir } from "./helpers";
 
 let dir: string;
@@ -170,5 +172,21 @@ describe("uploads with the same name at the same time", () => {
       expect((await Promise.all(files.map((n) => readFile(join(dir, n), "utf8")))).sort()).toEqual(contents);
     }
     expect((await readdir(dir)).filter((n) => n.startsWith("."))).toEqual([]);
+  });
+});
+
+describe("image decoders", () => {
+  const svg = new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"><rect width="9" height="9"/></svg>');
+
+  it("never see an SVG that is named like a photo", async () => {
+    await expect(sharpThumbnailer().generate(svg, 128)).rejects.toThrow("not a supported image");
+    await expect(sharpImages().transform(svg, { format: "png" })).rejects.toThrow("not a supported image");
+  });
+
+  it("still accept every format sharp writes here", async () => {
+    const image = sharp({ create: { width: 8, height: 8, channels: 3, background: "red" } });
+    for (const format of ["jpeg", "png", "webp", "gif", "avif", "tiff"] as const) {
+      expect((await sharpThumbnailer().generate(await image.clone().toFormat(format).toBuffer(), 128)).length).toBeGreaterThan(0);
+    }
   });
 });

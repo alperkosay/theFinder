@@ -31,6 +31,24 @@ function loadSharp(): Promise<Sharp | null> {
 }
 
 /**
+ * sharp picks the decoder from the content, whatever the extension says: an SVG named "photo.png"
+ * would reach the SVG renderer. Only the raster formats listed in `EXTENSIONS` get that far.
+ */
+function assertRaster(input: Uint8Array): void {
+  const head = String.fromCharCode(...input.subarray(0, 12));
+  const known =
+    head.startsWith("\xff\xd8\xff") || // JPEG
+    head.startsWith("\x89PNG\r\n\x1a\n") ||
+    head.startsWith("GIF8") ||
+    (head.startsWith("RIFF") && head.slice(8) === "WEBP") ||
+    /^(II[*+]\0|MM\0[*+])/.test(head) || // TIFF, BigTIFF
+    head.slice(4, 8) === "ftyp"; // AVIF, HEIC
+  if (!known) throw new TheFinderError("INVALID_IMAGE", "This file is not a supported image");
+}
+
+const EXTENSIONS = ["jpg", "jpeg", "jfif", "png", "webp", "gif", "avif", "tif", "tiff", "heic", "heif"];
+
+/**
  * Thumbnail generator backed by `sharp` (already installed in every Next.js app for `next/image`;
  * elsewhere `npm i sharp`). Honors EXIF orientation, keeps the aspect ratio and never upscales.
  */
@@ -38,11 +56,12 @@ export function sharpThumbnailer(options: SharpThumbnailerOptions = {}): Thumbna
   const quality = options.quality ?? 78;
   const limitInputPixels = options.maxPixels ?? 120_000_000;
   return {
-    extensions: ["jpg", "jpeg", "jfif", "png", "webp", "gif", "avif", "tif", "tiff", "heic", "heif"],
+    extensions: [...EXTENSIONS],
     extension: "webp",
     async generate(input, size) {
       const sharp = await loadSharp();
       if (!sharp) throw new TheFinderError("UNSUPPORTED", "Thumbnails are unavailable");
+      assertRaster(input);
       const buffer = await sharp(input, { limitInputPixels, failOn: "none" })
         .rotate()
         .resize(size, size, { fit: "inside", withoutEnlargement: true })
@@ -70,11 +89,12 @@ export function sharpImages(options: SharpImagesOptions = {}): ImageProcessor {
   const limitInputPixels = options.maxPixels ?? 120_000_000;
   const effort = options.effort ?? 4;
   return {
-    extensions: ["jpg", "jpeg", "jfif", "png", "webp", "gif", "avif", "tif", "tiff", "heic", "heif"],
+    extensions: [...EXTENSIONS],
     formats: ["jpeg", "png", "webp", "avif", "gif"],
     async transform(input, options) {
       const sharp = await loadSharp();
       if (!sharp) throw new TheFinderError("UNSUPPORTED", "Image processing is unavailable");
+      assertRaster(input);
       try {
         return await run(sharp, input, options);
       } catch (e) {
