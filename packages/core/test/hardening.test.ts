@@ -1,6 +1,6 @@
 // Regression tests for the issues found by the second security and performance review.
 import { existsSync } from "node:fs";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { localDriver } from "../src/drivers/local";
@@ -103,5 +103,20 @@ describe("permission rules cannot be shaken off by moving things around", () => 
     for (const cut of [false, true]) expect(await a.fail("paste", { ids: [id("v", "/src/app")], dst: id("v", "/dst"), cut })).toBe("FORBIDDEN");
     expect(has("dst/app")).toBe(false);
     expect(has("src/app/config.json")).toBe(true);
+  });
+});
+
+describe("links inside the root", () => {
+  it("are followed under their own name only, whatever the case", async () => {
+    await put("store/s.txt", "top secret");
+    await put("Open/o.txt", "open");
+    await symlink(join(dir, "store"), join(dir, "secret"), "junction");
+    await symlink(join(dir, "Open"), join(dir, "link"), "junction");
+    const a = one({ permission: (_action, path) => !/^\/(secret|store)(\/|$)/.test(path) });
+    expect(await a.fail("get", { id: id("v", "/secret/s.txt") })).toBe("FORBIDDEN");
+    expect(await a.fail("get", { id: id("v", "/SECRET/s.txt") })).toBe("NOT_FOUND");
+    expect((await a.ok("get", { id: id("v", "/link/o.txt") })).content).toBe("open");
+    expect(await a.fail("get", { id: id("v", "/link/O.txt") })).toBe("NOT_FOUND");
+    expect((await a.ok("ls", { id: root })).entries.map((e: { name: string }) => e.name).sort()).toEqual(["Open", "link", "secret", "store"]);
   });
 });

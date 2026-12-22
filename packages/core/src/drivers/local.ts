@@ -76,15 +76,44 @@ export class LocalDriver implements StorageDriver {
     } catch {
       return true; // does not exist yet; its parent is checked by the caller
     }
-    if (real !== realRoot && !real.startsWith(realRoot + nodePath.sep)) return false;
+    if (!isWithin(realRoot, real)) return false;
     // Permissions, reserved names and hidden-path rules all look at the path as the client spelled
     // it. A case-insensitive file system opens "/SECRET" for "/secret", and Windows 8.3 short names
     // ("TF-TRA~1") reach ".tf-trash": anything that resolves under another spelling is refused.
     const rel = abs.slice(this.root.length);
     const realRel = real.slice(realRoot.length);
     if (realRel === rel || real === alias) return true;
-    if (sameIgnoringCase(realRel, rel)) return false;
-    return !(WINDOWS && /~\d/.test(rel));
+    return this.spelledAsStored(realRoot, rel);
+  }
+
+  /**
+   * Called when a path resolves somewhere else than written: fine when a link inside the root is the
+   * reason, not when a segment is merely another spelling (case, Unicode form, short name) of what
+   * is on disk. Follows the path one segment at a time to tell the two apart.
+   */
+  private async spelledAsStored(realRoot: string, rel: string): Promise<boolean> {
+    let dir = realRoot;
+    for (const segment of rel.split(nodePath.sep).filter(Boolean)) {
+      const child = nodePath.join(dir, segment);
+      try {
+        const real = await fs.realpath(child);
+        // A link resolves to its target, so only the folder listing knows how its own name is spelled.
+        if (real !== child && !((await fs.lstat(child)).isSymbolicLink() && (await fs.readdir(dir)).includes(segment))) return false;
+        dir = real;
+      } catch {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /** Containment only, for names that come from a folder listing and so are spelled as stored. */
+  private async resolvesInside(abs: string): Promise<boolean> {
+    const realRoot = await this.getRealRoot();
+    return fs.realpath(abs).then(
+      (real) => isWithin(realRoot, real),
+      () => true,
+    );
   }
 
   private async safe(path: VolumePath, alias?: string): Promise<string> {
@@ -132,7 +161,7 @@ export class LocalDriver implements StorageDriver {
       const childPath = `${base}/${d.name}`;
       try {
         if (d.isSymbolicLink()) {
-          if (!this.followSymlinks || !(await this.contained(childAbs))) return null;
+          if (!this.followSymlinks || !(await this.resolvesInside(childAbs))) return null;
           return this.toStat(childPath, await fs.stat(childAbs));
         }
         if (!d.isFile() && !d.isDirectory()) return null; // sockets, fifos, devices
@@ -151,7 +180,7 @@ export class LocalDriver implements StorageDriver {
       if (d.isDirectory()) return true;
       if (d.isSymbolicLink() && this.followSymlinks) {
         const child = nodePath.join(abs, d.name);
-        if ((await this.contained(child)) && (await fs.stat(child).catch(() => null))?.isDirectory()) return true;
+        if ((await this.resolvesInside(child)) && (await fs.stat(child).catch(() => null))?.isDirectory()) return true;
       }
     }
     return false;
@@ -258,7 +287,7 @@ export class LocalDriver implements StorageDriver {
   /** Recursive copy that never follows a symlink out of the root. */
   private async copyRecursive(src: string, dst: string): Promise<void> {
     const l = await fs.lstat(src);
-    if (l.isSymbolicLink() && (!this.followSymlinks || !(await this.contained(src)))) return;
+    if (l.isSymbolicLink() && (!this.followSymlinks || !(await this.resolvesInside(src)))) return;
     const s = l.isSymbolicLink() ? await fs.stat(src) : l;
     if (!s.isDirectory()) {
       await fs.copyFile(src, dst, constants.COPYFILE_EXCL);
@@ -358,6 +387,8 @@ async function replaceFile(tmp: string, dst: string): Promise<void> {
     }
   }
 }
+
+const isWithin = (root: string, real: string) => real === root || real.startsWith(root + nodePath.sep);
 
 function isMissing(e: unknown): boolean {
   const code = (e as NodeJS.ErrnoException)?.code;
