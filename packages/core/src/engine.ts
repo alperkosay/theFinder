@@ -25,6 +25,7 @@ import { emptyTrash, isReservedPath, listTrash, moveToTrash, parseTrashPath, pur
 import {
   deleteVersions,
   forgetVersions,
+  HistoryIndex,
   listVersions,
   pruneVersions,
   relocateVersions,
@@ -557,6 +558,7 @@ export class TheFinder {
     const permanent = bool(p, "permanent");
     const removed: string[] = [];
     const trashed: Entry[] = [];
+    const histories = new HistoryIndex();
     for (const id of list(p, "ids")) {
       const { vol, path } = this.target(id);
       vol.assertNotRoot(path);
@@ -570,7 +572,7 @@ export class TheFinder {
       } else {
         await vol.driver.remove(path);
         changes.push({ type: "deleted", volume: vol.id, path, kind: stat.kind });
-        await forgetVersions(vol, path, stat.kind);
+        await forgetVersions(vol, path, stat.kind, histories);
       }
       if (stat.kind === "file") await this.thumbs?.forget(vol, path);
       removed.push(id);
@@ -607,6 +609,7 @@ export class TheFinder {
 
   /** Permanently deletes trash items: `{ ids }`, or everything with `{ all: true }` (optionally one `volume`). */
   private async purge(p: Params, changes: EntryChange[]) {
+    const histories = new HistoryIndex();
     if (bool(p, "all")) {
       const only = str(p, "volume", false);
       for (const vol of this.volumes.values()) {
@@ -615,7 +618,7 @@ export class TheFinder {
         const items = await listTrash(vol, changes);
         await emptyTrash(vol);
         for (const e of items) changes.push({ type: "purged", volume: vol.id, trashId: e.trash!.id });
-        for (const e of items) await this.forgetIfGone(vol, e.trash!.originalPath, e.kind);
+        for (const e of items) await this.forgetIfGone(vol, e.trash!.originalPath, e.kind, histories);
       }
       return { removed: [], all: true };
     }
@@ -626,15 +629,15 @@ export class TheFinder {
       const origin = await trashOrigin(vol, tid);
       await purgeOne(vol, tid);
       changes.push({ type: "purged", volume: vol.id, trashId: tid });
-      if (origin) await this.forgetIfGone(vol, origin.path, origin.kind);
+      if (origin) await this.forgetIfGone(vol, origin.path, origin.kind, histories);
       removed.push(id);
     }
     return { removed, all: false };
   }
 
   /** A history follows its file into the trash; it is dropped once the item is gone for good. */
-  private async forgetIfGone(vol: Volume, path: VolumePath, kind: DriverStat["kind"]): Promise<void> {
-    if (!(await vol.driver.stat(path).catch(() => null))) await forgetVersions(vol, path, kind);
+  private async forgetIfGone(vol: Volume, path: VolumePath, kind: DriverStat["kind"], histories: HistoryIndex): Promise<void> {
+    if (!(await vol.driver.stat(path).catch(() => null))) await forgetVersions(vol, path, kind, histories);
   }
 
   private async paste(p: Params, changes: EntryChange[]) {
@@ -646,6 +649,7 @@ export class TheFinder {
     const added: Entry[] = [];
     const removed: string[] = [];
     const skipped: string[] = [];
+    const histories = new HistoryIndex();
 
     for (const id of list(p, "ids")) {
       const src = this.target(id);
@@ -680,7 +684,10 @@ export class TheFinder {
           dst.vol.assertCan("delete", existing.path);
           await this.assertTree(dst.vol, existing.path, "delete");
           // The replaced file stays in the history of its path.
-          if (existing.kind === "file" && stat.kind === "file") await snapshot(dst.vol, existing, "replace");
+          if (existing.kind === "file" && stat.kind === "file") {
+            await snapshot(dst.vol, existing, "replace");
+            histories.reset(dst.vol);
+          }
           await dst.vol.driver.remove(existing.path);
           displaced = existing;
           removed.push(dst.vol.entry(existing).id);
@@ -707,8 +714,8 @@ export class TheFinder {
         changes.push({ type: "moved", from: { volume: src.vol.id, path: src.path }, to: { volume: dst.vol.id, path: target }, kind: stat.kind });
         removed.push(id);
         if (stat.kind === "file") await this.thumbs?.forget(src.vol, src.path);
-        if (sameVolume) await relocateVersions(src.vol, src.path, target, stat.kind);
-        else await forgetVersions(src.vol, src.path, stat.kind);
+        if (sameVolume) await relocateVersions(src.vol, src.path, target, stat.kind, histories);
+        else await forgetVersions(src.vol, src.path, stat.kind, histories);
       }
       added.push(await this.entryAt(dst.vol, target));
     }

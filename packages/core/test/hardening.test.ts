@@ -210,3 +210,24 @@ describe("smaller leaks", () => {
     log.mockRestore();
   });
 });
+
+describe("version histories", () => {
+  it("are scanned once per command, and still follow every folder", async () => {
+    const driver = localDriver({ root: dir });
+    const a = api(createTheFinder({ volumes: [{ id: "v", driver }], maxEditSize: 1000 }));
+    for (const f of ["a", "b", "c"]) {
+      await put(`${f}/note.txt`, "old");
+      await a.ok("put", { id: id("v", `/${f}/note.txt`), content: "new" });
+    }
+    await put("out/keep.txt");
+    const reads = vi.spyOn(driver, "read");
+    await a.ok("paste", { ids: ["a", "b", "c"].map((f) => id("v", `/${f}`)), dst: id("v", "/out"), cut: true });
+    expect(reads.mock.calls.filter(([path]) => path.endsWith("file.json"))).toHaveLength(3);
+    for (const f of ["a", "b", "c"]) expect((await a.ok("versions", { id: id("v", `/out/${f}/note.txt`) })).versions).toHaveLength(1);
+
+    reads.mockClear();
+    await a.ok("rm", { ids: ["a", "b", "c"].map((f) => id("v", `/out/${f}`)), permanent: true });
+    expect(reads.mock.calls.filter(([path]) => path.endsWith("file.json"))).toHaveLength(3);
+    expect(await readdir(join(dir, ".tf-versions"))).toEqual([]);
+  });
+});
