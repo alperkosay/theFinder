@@ -34,12 +34,28 @@ export interface UploadChunk {
   /** Byte offset of this chunk in the file. */
   offset: number;
   data: Uint8Array;
+  /**
+   * False when the upload must not replace a file that appeared at `path` in the meantime: throw
+   * `EXISTS` on the last chunk to be called again with another name in the same folder.
+   */
+  overwrite?: boolean;
 }
 
 export interface UploadChunkResult {
   /** State to send back with the next chunk. */
   session: string;
   done: boolean;
+}
+
+export interface DriverSearchOptions {
+  /** Stop after looking at this many items. Default: up to the driver. */
+  maxScanned?: number;
+  /** Folders to leave out of the scan, as volume paths. */
+  exclude?: VolumePath[];
+  /** Stops the scan when the client is gone. */
+  signal?: AbortSignal;
+  /** Called when the scan stopped before the end, so the result may be incomplete. */
+  onTruncated?: () => void;
 }
 
 /**
@@ -57,8 +73,8 @@ export interface StorageDriver {
   mkdir(path: VolumePath): Promise<void>;
   read(path: VolumePath, range?: ByteRange): Promise<ReadableStream<Uint8Array>>;
   write(path: VolumePath, data: WriteData): Promise<void>;
-  /** Removes a file, or a directory recursively. */
-  remove(path: VolumePath): Promise<void>;
+  /** Removes a file, or a directory recursively. `kind` is given when known, to save a lookup. */
+  remove(path: VolumePath, kind?: EntryKind): Promise<void>;
   /** Copies a file, or a directory recursively. Destination must not exist. */
   copy(from: VolumePath, to: VolumePath): Promise<void>;
   /** Moves/renames a file or directory. Destination must not exist. */
@@ -69,7 +85,7 @@ export interface StorageDriver {
    * Optional fast recursive search below `path`. Return entries whose name satisfies `match`,
    * at most `limit`. The engine falls back to a tree walk when missing.
    */
-  search?(path: VolumePath, match: (name: string) => boolean, limit: number): Promise<DriverStat[]>;
+  search?(path: VolumePath, match: (name: string) => boolean, limit: number, options?: DriverSearchOptions): Promise<DriverStat[]>;
   /**
    * Optional direct URL for a file (e.g. an S3 presigned URL). When it returns a URL the
    * engine redirects instead of streaming the file through the server.
@@ -269,7 +285,7 @@ export interface ThumbnailOptions {
   generator: Thumbnailer;
   /** Allowed sizes in px; requests snap to the nearest one. Default: [128, 256, 512]. */
   sizes?: number[];
-  /** Larger source files are not thumbnailed (served as-is). Default: 40 MiB. */
+  /** Larger source files are not thumbnailed; the UI shows an icon for them. Default: 40 MiB. */
   maxInputSize?: number;
   /** Max thumbnails generated at the same time. Default: 2. */
   concurrency?: number;
@@ -344,6 +360,8 @@ export interface TheFinderOptions {
   maxImageSize?: number;
   /** Max total uncompressed size when extracting an archive (zip bomb guard). Default: 4 GiB. */
   maxExtractSize?: number;
+  /** Max number of files and folders in an archive that `extract` accepts. Default: 50 000. */
+  maxExtractEntries?: number;
   /**
    * Max size of a POST body. Larger requests are refused before they are buffered, and before
    * `authorize` runs. Must fit an upload chunk (`chunkSize`) plus form overhead. Default: no limit.

@@ -11,7 +11,7 @@ const finder = createTheFinder({
   thumbnails: { generator: sharpThumbnailer() },
   // Bulk resize / compress / convert (WebP, AVIF...) from the "Optimize images" dialog.
   images: sharpImages(),
-  // authorize: ({ request }) => request.headers.get("authorization") === `Bearer ${process.env.TOKEN}`,
+  // authorize: ({ request }) => !!process.env.TOKEN && request.headers.get("authorization") === `Bearer ${process.env.TOKEN}`,
 });
 
 const app = express();
@@ -20,6 +20,7 @@ const app = express();
 app.use(express.json());
 
 app.all("/api/files", toExpress(finder.handler));
+// Public: the finder's `authorize` does not apply here. Pass an `authorize` of its own for private files.
 app.get("/uploads/*path", toExpress(createFileServer({ driver, prefix: "/uploads" })));
 
 const port = Number(process.env.PORT ?? 3400);

@@ -47,6 +47,7 @@ Same as `new TheFinder(options)`. Throws an `Error` right away on a bad configur
 | `maxImageSize` | `number` | 60 MiB | Largest input for `transform` |
 | `maxExtractSize` | `number` | 4 GiB | Total size `extract` may unpack (zip-bomb protection) |
 | `csrfProtection` | `boolean` | `true` | Requires the `x-thefinder` header on `POST` requests |
+| `maxExtractEntries` | `number` | 50 000 | Number of files and folders an archive may contain for `extract` |
 | `maxRequestSize` | `number` | no limit | Max `POST` body size; larger bodies are refused before they are read. Leave room for one upload chunk (`chunkSize`) plus form overhead |
 
 ### `VolumeOptions`
@@ -253,7 +254,7 @@ createTheFinder({ volumes, thumbnails: { generator: sharpThumbnailer(), sizes: [
 |---|---|---|---|
 | `generator` | `Thumbnailer` | — | Required |
 | `sizes` | `number[]` | `[128, 256, 512]` | Allowed sizes; requests are rounded to the nearest one |
-| `maxInputSize` | `number` | 40 MiB | Larger files are not thumbnailed; the original is sent |
+| `maxInputSize` | `number` | 40 MiB | Larger files are not thumbnailed; the UI shows an icon for them |
 | `concurrency` | `number` | 2 | Maximum number of generations at the same time |
 
 Thumbnails are kept in the volume's `.tf-thumbs/` folder. They are regenerated when the source changes and cleaned up when the file is deleted, moved or renamed.
@@ -311,6 +312,8 @@ interface ImageTransformOptions { format: ImageFormat; width?: number; height?: 
 ## Serving files
 
 ### `createFileServer(options)`
+
+> **Not covered by the finder's `authorize` and `permission`:** every non-hidden file is public unless this server gets its own `authorize`.
 
 A Web-standard handler that serves the files of a driver under a URL prefix.
 

@@ -35,6 +35,8 @@ Döner: `{ GET, POST, HEAD }`. `HEAD`'i de dışa aktarırsanız Range destekli 
 
 ## `createUploadsRoute(options?)`
 
+> **Finder'ın `authorize` ve `permission` kuralları burada geçerli değildir:** ayrıca `authorize` verilmezse gizli olmayan her dosya herkese açıktır.
+
 `app/uploads/[...path]/route.ts` için dosya sunucusu. Dosyaları her istekte diskten okur, bu yüzden build'den sonra yüklenen dosyalar da hemen sunulur (`public/` klasöründe böyle olmaz).
 
 ```ts

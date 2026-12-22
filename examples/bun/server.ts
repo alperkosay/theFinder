@@ -19,6 +19,7 @@ const server = Bun.serve({
     // Bun bundles the React UI (TSX + CSS) on the fly.
     "/": index,
     "/api/files": finder.handler,
+    // Public: the finder's `authorize` does not apply here. Pass an `authorize` of its own for private files.
     "/uploads/*": createFileServer({ driver, prefix: "/uploads" }),
   },
   development: process.env.NODE_ENV !== "production",

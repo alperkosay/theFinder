@@ -17,13 +17,15 @@ import type {
   ImageProcessor,
   InitResult,
   TransformResult,
+  UploadChunkResult,
   VolumePath,
 } from "./types";
 import { THUMBS_ROOT, ThumbnailService } from "./thumbnails";
-import { emptyTrash, isReservedPath, listTrash, moveToTrash, parseTrashPath, purgeOne, restoreFromTrash, trashOrigin } from "./trash";
+import { emptyTrash, isReservedPath, listTrash, moveToTrash, parseTrashPath, purgeOne, RESERVED_NAMES, restoreFromTrash, trashOrigin } from "./trash";
 import {
   deleteVersions,
   forgetVersions,
+  HistoryIndex,
   listVersions,
   pruneVersions,
   relocateVersions,
@@ -40,6 +42,8 @@ import { createZipStream, type ZipSource } from "./zip/writer";
 /** Package version, inlined at build time so it follows releases. */
 export const VERSION: string = version;
 const MiB = 1024 * 1024;
+/** Largest original sent in place of a thumbnail that could not be made. */
+const MAX_THUMB_FALLBACK = MiB;
 
 type Params = Record<string, unknown>;
 type Target = { vol: Volume; path: VolumePath };
@@ -199,8 +203,8 @@ export class TheFinder {
       tree: (e, p) => e.tree(p),
       parents: (e, p) => e.parents(p),
       info: (e, p) => e.info(p),
-      size: (e, p) => e.size(p),
-      search: (e, p) => e.search(p),
+      size: (e, p, ctx) => e.size(p, ctx.request.signal),
+      search: (e, p, ctx) => e.search(p, ctx.request.signal),
       mkdir: (e, p) => e.mkdir(p),
       mkfile: (e, p) => e.mkfile(p),
       rename: (e, p, _, c) => e.rename(p, c),
@@ -252,7 +256,8 @@ export class TheFinder {
       return result instanceof Response ? result : json({ ok: true, data: result });
     } catch (e) {
       const err = mapNativeError(e);
-      if (err.code === "INTERNAL") console.error("[thefinder]", ctx?.cmd ?? "", e);
+      // A client that went away is no failure; nobody reads this response either.
+      if (err.code === "INTERNAL" && !request.signal.aborted) console.error("[thefinder]", ctx?.cmd ?? "", e);
       return json({ ok: false, error: { code: err.code, message: err.message } }, err.status);
     }
   };
@@ -314,13 +319,15 @@ export class TheFinder {
   /**
    * Depth-first walk below `path` (excluding `path` itself), skipping hidden items, and items the
    * `permission` callback does not let the user read (so a readable folder never exposes an
-   * unreadable one inside it through search, size, download or archive).
+   * unreadable one inside it through search, size, download or archive). Stops when `signal` aborts:
+   * the UI cancels a search on every keystroke, and nobody is waiting for the rest of the old one.
    */
-  private async *walk(vol: Volume, path: VolumePath): AsyncGenerator<DriverStat> {
+  private async *walk(vol: Volume, path: VolumePath, signal?: AbortSignal): AsyncGenerator<DriverStat> {
+    signal?.throwIfAborted();
     for (const s of await vol.list(path)) {
       if (!vol.can("read", s.path)) continue;
       yield s;
-      if (s.kind === "dir") yield* this.walk(vol, s.path);
+      if (s.kind === "dir") yield* this.walk(vol, s.path, signal);
     }
   }
 
@@ -339,6 +346,46 @@ export class TheFinder {
       }
     };
     if ((await vol.stat(path)).kind === "dir") await visit(path);
+  }
+
+  /** Creating an item needs write access on the folder it goes into and on its own path. */
+  private assertCanCreate(vol: Volume, target: VolumePath): void {
+    vol.assertCreatable(target);
+    vol.assertCan("write", dirname(target));
+    vol.assertCan("write", target);
+  }
+
+  /**
+   * Checks everything a rename, move, copy or restore of `stat` to `target` would touch, before
+   * anything is changed: `actions` on every source item, and write access on every path it lands on.
+   * `read` belongs in `actions` even for a move, or a rule on "/docs/secret" could be shaken off by
+   * renaming "/docs". `origin` is the path the source rules apply to (the original one for trash).
+   */
+  private async assertTransfer(from: Volume, stat: DriverStat, actions: Action[], to: Volume, target: VolumePath, origin = stat.path): Promise<void> {
+    this.assertCanCreate(to, target);
+    const across = from !== to;
+    for (const action of actions) from.assertCan(action, origin);
+    if (stat.kind !== "dir" || (!across && !from.options.permission)) return;
+    const base = stat.path === "/" ? 0 : stat.path.length;
+    const visit = async (dir: VolumePath): Promise<void> => {
+      for (const s of await from.driver.list(dir)) {
+        if (across && from.isHiddenPath(s.path)) {
+          // Copies leave hidden items behind; a move would then delete them with the source.
+          if (!actions.includes("delete")) continue;
+          throw new TheFinderError("HIDDEN_ITEMS", "This folder contains hidden files, which cannot be moved to another volume. Copy it instead.");
+        }
+        const rel = s.path.slice(base);
+        for (const action of actions) from.assertCan(action, origin + rel);
+        to.assertCan("write", target + rel);
+        if (across) {
+          // Another volume may have stricter rules.
+          to.assertCreatable(target + rel);
+          if (s.kind === "file") to.assertExtensionAllowed(s.name);
+        }
+        if (s.kind === "dir") await visit(s.path);
+      }
+    };
+    await visit(stat.path);
   }
 
   // --- navigation ----------------------------------------------------------------------------
@@ -395,7 +442,7 @@ export class TheFinder {
     };
   }
 
-  private async size(p: Params) {
+  private async size(p: Params, signal: AbortSignal) {
     let size = 0;
     let files = 0;
     let dirs = 0;
@@ -408,7 +455,7 @@ export class TheFinder {
         files++;
         continue;
       }
-      for await (const s of this.walk(vol, path)) {
+      for await (const s of this.walk(vol, path, signal)) {
         if (s.kind === "dir") {
           dirs++;
         } else {
@@ -420,30 +467,35 @@ export class TheFinder {
     return { size, files, dirs };
   }
 
-  private async search(p: Params) {
+  private async search(p: Params, signal: AbortSignal) {
     const { vol, path } = this.target(p.id);
     vol.assertCan("read", path);
     const q = fold(str(p, "q").trim());
     if (!q) return { entries: [] };
     const limit = this.options.searchLimit;
     const results: Entry[] = [];
+    let truncated = false;
     if (vol.driver.search) {
       const match = (name: string) => fold(name).includes(q);
       const readable = (p: VolumePath): boolean => {
         for (let cur = p; cur !== path && cur !== "/"; cur = dirname(cur)) if (!vol.can("read", cur)) return false;
         return true;
       };
-      for (const s of await vol.driver.search(path, match, limit * 2)) {
+      for (const s of await vol.driver.search(path, match, limit * 2, {
+        signal,
+        exclude: [...RESERVED_NAMES].map((n) => `/${n}`),
+        onTruncated: () => (truncated = true),
+      })) {
         if (!vol.isHiddenPath(s.path) && readable(s.path)) results.push(vol.entry(s));
         if (results.length >= limit) break;
       }
     } else {
-      for await (const s of this.walk(vol, path)) {
+      for await (const s of this.walk(vol, path, signal)) {
         if (fold(s.name).includes(q)) results.push(vol.entry(s));
         if (results.length >= limit) break;
       }
     }
-    return { entries: results, truncated: results.length >= limit };
+    return { entries: results, truncated: truncated || results.length >= limit };
   }
 
   // --- create / modify -----------------------------------------------------------------------
@@ -454,7 +506,7 @@ export class TheFinder {
     await vol.statDir(path);
     const name = vol.validateName(p.name);
     const target = joinPath(path, name);
-    vol.assertCreatable(target);
+    this.assertCanCreate(vol, target);
     if (await vol.driver.stat(target)) throw new TheFinderError("EXISTS", `"${name}" already exists`);
     await vol.driver.mkdir(target);
     return { entry: await this.entryAt(vol, target) };
@@ -467,7 +519,7 @@ export class TheFinder {
     const name = vol.validateName(p.name);
     vol.assertExtensionAllowed(name);
     const target = joinPath(path, name);
-    vol.assertCreatable(target);
+    this.assertCanCreate(vol, target);
     if (await vol.driver.stat(target)) throw new TheFinderError("EXISTS", `"${name}" already exists`);
     const content = typeof p.content === "string" ? p.content : "";
     this.assertWriteSize(vol, encoder.encode(content).byteLength, true);
@@ -484,10 +536,9 @@ export class TheFinder {
     if (name === stat.name) return { entry: vol.entry(stat), removed: [] };
     if (stat.kind === "file") vol.assertExtensionAllowed(name);
     const target = joinPath(dirname(path), name);
-    vol.assertCreatable(target);
+    await this.assertTransfer(vol, stat, ["read", "write"], vol, target);
     const caseOnly = name.toLowerCase() === stat.name.toLowerCase();
     if (!caseOnly && (await vol.driver.stat(target))) throw new TheFinderError("EXISTS", `"${name}" already exists`);
-    await this.assertTree(vol, path, "write");
     await vol.driver.move(path, target);
     changes.push({ type: "moved", from: { volume: vol.id, path }, to: { volume: vol.id, path: target }, kind: stat.kind });
     if (stat.kind === "file") await this.thumbs?.forget(vol, path);
@@ -503,9 +554,9 @@ export class TheFinder {
       vol.assertCan("read", path);
       vol.assertCan("write", dirname(path));
       const stat = await vol.stat(path);
-      await this.assertTree(vol, path, "read");
       const name = await vol.uniqueName(dirname(path), stat.name, stat.kind === "dir");
       const target = joinPath(dirname(path), name);
+      await this.assertTransfer(vol, stat, ["read"], vol, target);
       await vol.driver.copy(path, target);
       added.push(await this.entryAt(vol, target));
     }
@@ -517,6 +568,8 @@ export class TheFinder {
     const permanent = bool(p, "permanent");
     const removed: string[] = [];
     const trashed: Entry[] = [];
+    const trashReady = new Set<Volume>();
+    const histories = new HistoryIndex();
     for (const id of list(p, "ids")) {
       const { vol, path } = this.target(id);
       vol.assertNotRoot(path);
@@ -524,13 +577,14 @@ export class TheFinder {
       const stat = await vol.stat(path);
       await this.assertTree(vol, path, "delete");
       if (!permanent && vol.trash.enabled) {
-        const entry = await moveToTrash(vol, stat);
+        const entry = await moveToTrash(vol, stat, { rootReady: trashReady.has(vol) });
+        trashReady.add(vol);
         trashed.push(entry);
         changes.push({ type: "trashed", volume: vol.id, path, kind: stat.kind, trashId: entry.trash!.id });
       } else {
         await vol.driver.remove(path);
         changes.push({ type: "deleted", volume: vol.id, path, kind: stat.kind });
-        await forgetVersions(vol, path, stat.kind);
+        await forgetVersions(vol, path, stat.kind, histories);
       }
       if (stat.kind === "file") await this.thumbs?.forget(vol, path);
       removed.push(id);
@@ -559,7 +613,7 @@ export class TheFinder {
     const removed: string[] = [];
     for (const id of list(p, "ids")) {
       const { vol, tid } = this.trashTarget(id);
-      restored.push(await restoreFromTrash(vol, tid, changes));
+      restored.push(await restoreFromTrash(vol, tid, changes, (source, target, origin) => this.assertTransfer(vol, source, ["read"], vol, target, origin)));
       removed.push(id);
     }
     return { restored, removed };
@@ -567,6 +621,7 @@ export class TheFinder {
 
   /** Permanently deletes trash items: `{ ids }`, or everything with `{ all: true }` (optionally one `volume`). */
   private async purge(p: Params, changes: EntryChange[]) {
+    const histories = new HistoryIndex();
     if (bool(p, "all")) {
       const only = str(p, "volume", false);
       for (const vol of this.volumes.values()) {
@@ -575,7 +630,7 @@ export class TheFinder {
         const items = await listTrash(vol, changes);
         await emptyTrash(vol);
         for (const e of items) changes.push({ type: "purged", volume: vol.id, trashId: e.trash!.id });
-        for (const e of items) await this.forgetIfGone(vol, e.trash!.originalPath, e.kind);
+        for (const e of items) await this.forgetIfGone(vol, e.trash!.originalPath, e.kind, histories);
       }
       return { removed: [], all: true };
     }
@@ -586,15 +641,15 @@ export class TheFinder {
       const origin = await trashOrigin(vol, tid);
       await purgeOne(vol, tid);
       changes.push({ type: "purged", volume: vol.id, trashId: tid });
-      if (origin) await this.forgetIfGone(vol, origin.path, origin.kind);
+      if (origin) await this.forgetIfGone(vol, origin.path, origin.kind, histories);
       removed.push(id);
     }
     return { removed, all: false };
   }
 
   /** A history follows its file into the trash; it is dropped once the item is gone for good. */
-  private async forgetIfGone(vol: Volume, path: VolumePath, kind: DriverStat["kind"]): Promise<void> {
-    if (!(await vol.driver.stat(path).catch(() => null))) await forgetVersions(vol, path, kind);
+  private async forgetIfGone(vol: Volume, path: VolumePath, kind: DriverStat["kind"], histories: HistoryIndex): Promise<void> {
+    if (!(await vol.driver.stat(path).catch(() => null))) await forgetVersions(vol, path, kind, histories);
   }
 
   private async paste(p: Params, changes: EntryChange[]) {
@@ -606,6 +661,7 @@ export class TheFinder {
     const added: Entry[] = [];
     const removed: string[] = [];
     const skipped: string[] = [];
+    const histories = new HistoryIndex();
 
     for (const id of list(p, "ids")) {
       const src = this.target(id);
@@ -622,18 +678,10 @@ export class TheFinder {
         throw new TheFinderError("MOVE_INTO_ITSELF", `"${stat.name}" cannot be placed inside itself`);
       }
       if (stat.kind === "file") dst.vol.assertExtensionAllowed(stat.name);
-      await this.assertTree(src.vol, src.path, cut ? "delete" : "read");
-      if (!sameVolume && stat.kind === "dir") {
-        // Another volume may have stricter rules: check everything before copying anything.
-        for await (const s of this.walk(src.vol, src.path)) {
-          if (s.kind === "file") dst.vol.assertExtensionAllowed(s.name);
-          dst.vol.assertCreatable(joinPath(dst.path, `${stat.name}${s.path.slice(src.path.length)}`));
-        }
-      }
-
       let name = stat.name;
       let displaced: DriverStat | null = null;
       const existing = await dst.vol.driver.stat(joinPath(dst.path, name));
+      const actions: Action[] = cut ? ["read", "delete"] : ["read"];
       if (existing) {
         if (sameFolder || conflict === "rename") {
           name = await dst.vol.uniqueName(dst.path, name, stat.kind === "dir");
@@ -642,13 +690,16 @@ export class TheFinder {
           continue;
         } else if (conflict === "overwrite") {
           // Everything that could refuse the paste is checked before anything is deleted: the new
-          // item must be allowed at that path, and the replaced item must be deletable as a whole
+          // items must be allowed at their paths, and the replaced item must be deletable as a whole
           // (a folder takes its contents with it, like `rm`).
-          dst.vol.assertCreatable(joinPath(dst.path, name));
+          await this.assertTransfer(src.vol, stat, actions, dst.vol, joinPath(dst.path, name));
           dst.vol.assertCan("delete", existing.path);
           await this.assertTree(dst.vol, existing.path, "delete");
           // The replaced file stays in the history of its path.
-          if (existing.kind === "file" && stat.kind === "file") await snapshot(dst.vol, existing, "replace");
+          if (existing.kind === "file" && stat.kind === "file") {
+            await snapshot(dst.vol, existing, "replace");
+            histories.reset(dst.vol);
+          }
           await dst.vol.driver.remove(existing.path);
           displaced = existing;
           removed.push(dst.vol.entry(existing).id);
@@ -657,9 +708,9 @@ export class TheFinder {
         }
       }
       const target = joinPath(dst.path, name);
+      if (!displaced) await this.assertTransfer(src.vol, stat, actions, dst.vol, target);
       const dropped = (s: DriverStat): EntryChange => ({ type: "deleted", volume: dst.vol.id, path: s.path, kind: s.kind });
       try {
-        dst.vol.assertCreatable(target);
         if (sameVolume) await (cut ? src.vol.driver.move(src.path, target) : src.vol.driver.copy(src.path, target));
         else await this.copyAcross(src.vol, src.path, stat, dst.vol, target);
       } catch (e) {
@@ -675,8 +726,8 @@ export class TheFinder {
         changes.push({ type: "moved", from: { volume: src.vol.id, path: src.path }, to: { volume: dst.vol.id, path: target }, kind: stat.kind });
         removed.push(id);
         if (stat.kind === "file") await this.thumbs?.forget(src.vol, src.path);
-        if (sameVolume) await relocateVersions(src.vol, src.path, target, stat.kind);
-        else await forgetVersions(src.vol, src.path, stat.kind);
+        if (sameVolume) await relocateVersions(src.vol, src.path, target, stat.kind, histories);
+        else await forgetVersions(src.vol, src.path, stat.kind, histories);
       }
       added.push(await this.entryAt(dst.vol, target));
     }
@@ -717,6 +768,7 @@ export class TheFinder {
 
     let target: VolumePath;
     let driverSession: string | undefined;
+    let overwrite = false;
     const token = str(p, "session", false);
 
     if (!token) {
@@ -733,20 +785,21 @@ export class TheFinder {
       }
       if (vol.isHiddenPath(dir)) throw new TheFinderError("INVALID_NAME", "Hidden folders are not allowed");
       vol.assertCreatable(dir);
-      await vol.mkdirp(dir);
       target = joinPath(dir, name);
       vol.assertCreatable(target);
+      vol.assertCan("write", target);
+      await vol.mkdirp(dir);
       const existing = await vol.driver.stat(target);
       if (existing) {
         if (str(p, "conflict", false) === "overwrite" && existing.kind === "file") {
-          vol.assertCan("write", target);
-          await snapshot(vol, existing, "upload");
+          overwrite = true;
         } else {
           target = joinPath(dir, await vol.uniqueName(dir, name, false));
+          vol.assertCan("write", target);
         }
       }
     } else {
-      let session: { p?: unknown; s?: unknown };
+      let session: { p?: unknown; s?: unknown; o?: unknown };
       try {
         session = JSON.parse(new TextDecoder().decode(base64UrlDecode(token)));
       } catch {
@@ -754,6 +807,7 @@ export class TheFinder {
       }
       target = normalizePath(String(session.p ?? ""));
       driverSession = typeof session.s === "string" ? session.s : undefined;
+      overwrite = session.o === 1;
       // The session is client-held: re-check everything a first chunk would have checked.
       if (target === dst.path || !isInside(dst.path, target) || !driverSession) throw new TheFinderError("BAD_REQUEST", "Invalid upload session");
       for (const segment of target.slice(dst.path.length).split("/").filter(Boolean)) vol.validateName(segment);
@@ -763,18 +817,26 @@ export class TheFinder {
     }
 
     // Drivers only put the file in place on the last chunk, so whatever is there now gets replaced.
-    const watched = !!this.options.onEntriesChanged && index === total - 1;
-    const replacing = watched && (await vol.driver.stat(target))?.kind === "file";
-    const result = await vol.driver.uploadChunk({
-      path: target,
-      session: driverSession,
-      index,
-      total,
-      size,
-      offset,
-      data: new Uint8Array(await chunk.arrayBuffer()),
-    });
-    const session = base64UrlEncode(encoder.encode(JSON.stringify({ p: target, s: result.session })));
+    const last = index === total - 1;
+    const existing = last && overwrite ? await vol.driver.stat(target) : null;
+    const replacing = existing?.kind === "file";
+    if (replacing) await snapshot(vol, existing, "upload");
+    const data = new Uint8Array(await chunk.arrayBuffer());
+    const wanted = basename(target);
+    let result: UploadChunkResult;
+    for (let attempt = 1; ; attempt++) {
+      try {
+        result = await vol.driver.uploadChunk({ path: target, session: driverSession, index, total, size, offset, data, overwrite });
+        break;
+      } catch (e) {
+        // Another upload took the name since it was picked: both files are kept.
+        if (!last || overwrite || attempt >= 10 || !isTheFinderError(e) || e.code !== "EXISTS") throw e;
+        const dir = dirname(target);
+        target = joinPath(dir, await vol.uniqueName(dir, wanted, false));
+        vol.assertCan("write", target);
+      }
+    }
+    const session = base64UrlEncode(encoder.encode(JSON.stringify({ p: target, s: result.session, ...(overwrite && { o: 1 }) })));
     if (!result.done) return { done: false, session };
     if (replacing) changes.push({ type: "replaced", volume: vol.id, path: target });
     return { done: true, session, entry: await this.entryAt(vol, target) };
@@ -812,7 +874,9 @@ export class TheFinder {
 
   /**
    * Small preview of an image, generated on first use and cached. Falls back to the original file
-   * when thumbnails are disabled, the format is not supported or generation fails.
+   * when thumbnails are disabled or the format is not supported. When this one image cannot be
+   * turned into a thumbnail only a small original is sent instead: the UI shows an icon for the rest,
+   * rather than loading a huge photo into a tile.
    */
   private async thumb(p: Params, request: Request): Promise<Response> {
     const { vol, path } = this.target(p.id);
@@ -826,6 +890,8 @@ export class TheFinder {
       thumb = await this.thumbs.get(vol, stat, size);
     } catch (e) {
       if (!isTheFinderError(e)) console.warn("[thefinder] thumbnail failed:", stat.path, (e as Error)?.message ?? e);
+      const unavailable = isTheFinderError(e) && e.code === "UNSUPPORTED";
+      if (!unavailable && stat.size > MAX_THUMB_FALLBACK) throw isTheFinderError(e) ? e : new TheFinderError("INVALID_IMAGE", "This image has no thumbnail");
       return this.file({ id: p.id }, request);
     }
     return serveFile({
@@ -917,7 +983,7 @@ export class TheFinder {
       dst.vol.assertExtensionAllowed(requested);
       const name = await dst.vol.uniqueName(dst.path, requested, false);
       const target = joinPath(dst.path, name);
-      dst.vol.assertCreatable(target);
+      this.assertCanCreate(dst.vol, target);
       this.assertWriteSize(dst.vol, data.byteLength, !blob);
       await dst.vol.driver.write(target, data);
       return { entry: await this.entryAt(dst.vol, target), created: true };
@@ -958,7 +1024,7 @@ export class TheFinder {
     const requested = str(p, "name", false) || (stats.length === 1 ? `${stats[0]!.name}.zip` : "Archive.zip");
     const name = await vol.uniqueName(dir, vol.validateName(requested.endsWith(".zip") ? requested : `${requested}.zip`), false);
     const target = joinPath(dir, name);
-    vol.assertCreatable(target);
+    this.assertCanCreate(vol, target);
 
     const walk = (path: VolumePath) => this.walk(vol, path);
     async function* sources(): AsyncGenerator<ZipSource> {
@@ -988,53 +1054,69 @@ export class TheFinder {
     vol.assertCan("write", dir);
 
     const read = (range: { start: number; end: number }) => vol.driver.read(path, range);
-    const entries = await readZipEntries(read, stat.size);
+    const entries = await readZipEntries(read, stat.size, this.options.maxExtractEntries ?? 50_000);
     const maxTotal = this.options.maxExtractSize ?? 4 * 1024 * MiB;
     const declared = entries.reduce((n, e) => n + e.size, 0);
     if (declared > maxTotal) throw new TheFinderError("TOO_LARGE", "Archive is too large to extract");
 
     const folderName = await vol.uniqueName(dir, stat.name.replace(/\.zip$/i, "") || "archive", true);
     const root = joinPath(dir, folderName);
-    vol.assertCreatable(root);
+    this.assertCanCreate(vol, root);
     await vol.driver.mkdir(root);
 
+    // Folders on the way are created too, so each of them must be writable as well.
+    const writable = (path: VolumePath): boolean => {
+      for (let cur = path; cur !== root; cur = dirname(cur)) if (!vol.can("write", cur)) return false;
+      return true;
+    };
     let written = 0;
     let skipped = 0;
-    for (const e of entries) {
-      let rel: VolumePath;
-      try {
-        rel = normalizePath(e.name);
-        // Zip-slip protection: every segment must be a valid single name.
-        for (const seg of rel.split("/").filter(Boolean)) vol.validateName(seg);
-      } catch {
-        skipped++;
-        continue;
+    try {
+      for (const e of entries) {
+        let rel: VolumePath;
+        try {
+          rel = normalizePath(e.name);
+          // Zip-slip protection: every segment must be a valid single name.
+          for (const seg of rel.split("/").filter(Boolean)) vol.validateName(seg);
+        } catch {
+          skipped++;
+          continue;
+        }
+        if (rel === "/" || rel.startsWith("/__MACOSX") || rel.endsWith("/.DS_Store")) continue;
+        const out = root + rel;
+        if (vol.isHiddenPath(out) || !writable(out)) {
+          skipped++;
+          continue;
+        }
+        if (e.dir) {
+          await vol.mkdirp(out);
+          continue;
+        }
+        try {
+          vol.assertExtensionAllowed(basename(out));
+          this.assertWriteSize(vol, e.size, false);
+        } catch {
+          skipped++;
+          continue;
+        }
+        await vol.mkdirp(dirname(out));
+        const maxFile = vol.options.maxUploadSize ?? Infinity;
+        let fileSize = 0;
+        const counter = new TransformStream<Uint8Array, Uint8Array>({
+          transform(chunk, controller) {
+            written += chunk.byteLength;
+            fileSize += chunk.byteLength;
+            // The sizes an archive declares may be lies: count what really comes out.
+            if (written > maxTotal || fileSize > maxFile) throw new TheFinderError("TOO_LARGE", "Archive is too large to extract");
+            controller.enqueue(chunk);
+          },
+        });
+        await vol.driver.write(out, (await openZipEntry(read, e)).pipeThrough(counter));
       }
-      if (rel === "/" || rel.startsWith("/__MACOSX") || rel.endsWith("/.DS_Store")) continue;
-      const out = root + rel;
-      if (vol.isHiddenPath(out) || !vol.can("write", out)) {
-        skipped++;
-        continue;
-      }
-      if (e.dir) {
-        await vol.mkdirp(out);
-        continue;
-      }
-      try {
-        vol.assertExtensionAllowed(basename(out));
-      } catch {
-        skipped++;
-        continue;
-      }
-      await vol.mkdirp(dirname(out));
-      const counter = new TransformStream<Uint8Array, Uint8Array>({
-        transform(chunk, controller) {
-          written += chunk.byteLength;
-          if (written > maxTotal) throw new TheFinderError("TOO_LARGE", "Archive is too large to extract");
-          controller.enqueue(chunk);
-        },
-      });
-      await vol.driver.write(out, (await openZipEntry(read, e)).pipeThrough(counter));
+    } catch (e) {
+      // The folder was created by this command: do not leave a half-extracted archive on the disk.
+      await vol.driver.remove(root).catch(() => {});
+      throw e;
     }
     return { entry: await this.entryAt(vol, root), skipped };
   }
@@ -1135,9 +1217,12 @@ export class TheFinder {
 
   // --- images --------------------------------------------------------------------------------
 
-  /** Image encoding is CPU heavy: at most two run at the same time, the rest wait in line. */
+  /**
+   * Image encoding is CPU heavy and holds whole images in memory: one runs at a time, the rest wait
+   * in line, so a big batch does not starve whatever else the machine is doing.
+   */
   private async imageSlot<T>(fn: () => Promise<T>): Promise<T> {
-    if (this.imageJobs >= 2) await new Promise<void>((resolve) => this.imageQueue.push(resolve));
+    if (this.imageJobs >= 1) await new Promise<void>((resolve) => this.imageQueue.push(resolve));
     this.imageJobs++;
     try {
       return await fn();
@@ -1227,8 +1312,10 @@ export class TheFinder {
     const maxSize = this.options.maxImageSize ?? 60 * MiB;
     if (stat.size > maxSize) throw new TheFinderError("TOO_LARGE", "Image is too large to process");
 
-    const input = await readAll(await vol.driver.read(path), maxSize);
-    const out = await this.imageSlot(() => images.transform(input, { format, width: o.width, height: o.height, quality: o.quality }));
+    const out = await this.imageSlot(async () => {
+      const input = await readAll(await vol.driver.read(path), maxSize);
+      return images.transform(input, { format, width: o.width, height: o.height, quality: o.quality });
+    });
     Object.assign(result, { after: out.data.byteLength, width: out.width, height: out.height });
     if (o.skipLarger && out.data.byteLength >= stat.size) return { ...result, skipped: "larger" };
     // A preview of the outcome (sizes for the bulk dialog): nothing is written.
@@ -1249,13 +1336,13 @@ export class TheFinder {
     const existing = await vol.driver.stat(target);
     let replaced = false;
     if (existing && o.replaceExisting && existing.kind === "file") {
-      vol.assertCan("write", target);
+      this.assertCanCreate(vol, target);
       await snapshot(vol, existing, "optimize");
       replaced = true;
     } else if (existing) {
       target = joinPath(dir, await vol.uniqueName(dir, wanted, false));
     }
-    vol.assertCreatable(target);
+    this.assertCanCreate(vol, target);
     await vol.driver.write(target, out.data);
     if (replaced) {
       changes.push({ type: "replaced", volume: vol.id, path: target });

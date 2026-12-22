@@ -47,6 +47,7 @@ const finder = createTheFinder({
 | `maxImageSize` | `number` | 60 MiB | `transform` için en büyük girdi |
 | `maxExtractSize` | `number` | 4 GiB | `extract` ile açılabilecek toplam boyut (zip bombası koruması) |
 | `csrfProtection` | `boolean` | `true` | `POST` isteklerinde `x-thefinder` başlığını zorunlu tutar |
+| `maxExtractEntries` | `number` | 50.000 | `extract` ile açılacak arşivdeki en fazla dosya ve klasör sayısı |
 | `maxRequestSize` | `number` | sınırsız | En büyük `POST` gövdesi; daha büyük gövdeler okunmadan reddedilir. Bir yükleme parçasına (`chunkSize`) ve form ek yüküne yer bırakın |
 
 ### `VolumeOptions`
@@ -253,7 +254,7 @@ createTheFinder({ volumes, thumbnails: { generator: sharpThumbnailer(), sizes: [
 |---|---|---|---|
 | `generator` | `Thumbnailer` | — | Zorunlu |
 | `sizes` | `number[]` | `[128, 256, 512]` | İzin verilen boyutlar; istekler en yakınına yuvarlanır |
-| `maxInputSize` | `number` | 40 MiB | Daha büyük dosyalar küçük resme çevrilmez, orijinal gönderilir |
+| `maxInputSize` | `number` | 40 MiB | Daha büyük dosyalar küçük resme çevrilmez, arayüz simge gösterir |
 | `concurrency` | `number` | 2 | Aynı anda en fazla kaç üretim yapılacağı |
 
 Küçük resimler volume'ün `.tf-thumbs/` klasöründe tutulur. Kaynak değişince yeniden üretilir; dosya silinince, taşınınca ya da adı değişince temizlenir.
@@ -311,6 +312,8 @@ interface ImageTransformOptions { format: ImageFormat; width?: number; height?: 
 ## Dosya sunumu
 
 ### `createFileServer(options)`
+
+> **Finder'ın `authorize` ve `permission` kuralları burada geçerli değildir:** ayrıca `authorize` verilmezse gizli olmayan her dosya herkese açıktır.
 
 Bir sürücüdeki dosyaları bir URL öneki altında sunan Web standardı handler.
 

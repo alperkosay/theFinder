@@ -90,10 +90,10 @@ function toEntry(vol: Volume, tid: string, meta: TrashMeta): Entry {
 }
 
 /** Moves an item into the trash. The sidecar is written first, so a crash never loses track of an item. */
-export async function moveToTrash(vol: Volume, stat: DriverStat): Promise<Entry> {
+export async function moveToTrash(vol: Volume, stat: DriverStat, options: { rootReady?: boolean } = {}): Promise<Entry> {
   const tid = newTid();
   const meta: TrashMeta = { v: 1, name: stat.name, originalPath: stat.path, deletedAt: Date.now(), kind: stat.kind, size: stat.size };
-  await vol.mkdirp(TRASH_ROOT);
+  if (!options.rootReady) await vol.mkdirp(TRASH_ROOT);
   await vol.driver.write(metaPath(tid), JSON.stringify(meta));
   try {
     await vol.driver.mkdir(itemDir(tid));
@@ -146,15 +146,23 @@ export async function countTrash(vol: Volume): Promise<number> {
  * Puts an item back where it was. Missing folders are recreated; name clashes get a numbered name.
  * Recorded in `changes` as soon as it is moved, with the path it actually went back to.
  */
-export async function restoreFromTrash(vol: Volume, tid: string, changes?: EntryChange[]): Promise<Entry> {
+export async function restoreFromTrash(
+  vol: Volume,
+  tid: string,
+  changes?: EntryChange[],
+  /** Throws when `source` may not go to `target`; `origin` is the path it was deleted from. */
+  check?: (source: DriverStat, target: VolumePath, origin: VolumePath) => Promise<void>,
+): Promise<Entry> {
   const meta = await readMeta(vol, tid);
   const source = joinPath(itemDir(tid), meta?.name ?? "");
-  if (!meta || !(await vol.driver.stat(source))) throw new TheFinderError("NOT_FOUND", "Item is no longer in the trash");
+  const item = meta && (await vol.driver.stat(source));
+  if (!item) throw new TheFinderError("NOT_FOUND", "Item is no longer in the trash");
   const dir = dirname(meta.originalPath);
   vol.assertCan("write", dir);
-  await vol.mkdirp(dir);
   const name = await vol.uniqueName(dir, meta.name, meta.kind === "dir");
   const target = joinPath(dir, name);
+  await check?.(item, target, meta.originalPath);
+  await vol.mkdirp(dir);
   await vol.driver.move(source, target);
   changes?.push({ type: "restored", volume: vol.id, trashId: tid, path: target, kind: meta.kind });
   await purgeOne(vol, tid);

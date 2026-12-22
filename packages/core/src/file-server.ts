@@ -21,6 +21,9 @@ const notFound = () => new Response("Not Found", { status: 404, headers: { "Cont
  * Web-standard handler that serves files from a driver under a URL prefix
  * (Range, ETag/304, content types, `?download`, sandbox CSP for HTML/SVG).
  *
+ * The finder's `authorize` and `permission` do not apply here: every non-hidden file is public
+ * unless this server gets its own `authorize`.
+ *
  * ```ts
  * Bun.serve({ routes: { "/uploads/*": createFileServer({ driver, prefix: "/uploads" }) } });
  * ```

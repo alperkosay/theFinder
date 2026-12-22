@@ -91,6 +91,15 @@ createTheFinder({
 });
 ```
 
+`authorize` and `permission` protect the API only. `createUploadsRoute()` serves every non-hidden file to anyone who knows its address, so private files need a check there too:
+
+```ts
+export const { GET, HEAD } = createUploadsRoute({
+  authorize: async (request, path) => !!(await getSession(request)),
+  cacheControl: "private, no-cache",
+});
+```
+
 ## All theFinder packages
 
 | Package | |

@@ -36,7 +36,8 @@
   "type": "module",
   "sideEffects": false,
   "files": [
-    "dist"
+    "dist",
+    "CHANGELOG.md"
   ],
   "main": "./dist/index.cjs",
   "module": "./dist/index.js",
@@ -85,7 +86,7 @@
     "node": ">=18.17"
   },
   "peerDependencies": {
-    "sharp": ">=0.33"
+    "sharp": ">=0.35.5"
   },
   "peerDependenciesMeta": {
     "sharp": {

@@ -180,7 +180,18 @@ createTheFinder({
 - `false` döndürmek 403, `UNAUTHORIZED` fırlatmak 401 verir.
 - `{ readOnly: true }` döndürülürse o istek için bütün volume'ler salt okunur olur. Arayüz yazma eylemlerini kendiliğinden gizler, API de yazma isteklerini `READ_ONLY` hatasıyla reddeder.
 - Arayüz 401 alınca `onUnauthorized` çağrılır, örneğin `<TheFinder onUnauthorized={() => location.assign("/login")} />`.
-- `/uploads` adresini de korumak isterseniz: `createUploadsRoute({ authorize: (request) => isSignedIn(request) })`.
+
+> **`/uploads` adresinin kilidi ayrıdır.** `authorize` ve `permission` yalnızca API'yi korur. `createUploadsRoute` ve `createFileServer`, gizli olmayan her dosyayı adresini bilen herkese sunar; özel dosyalar için oraya da `authorize` verin:
+
+```ts
+const canRead = (path: string) => !path.startsWith("/private/");
+const volumes = [{ id: "uploads", driver, url: "/uploads", permission: (action, path) => action !== "read" || canRead(path) }];
+
+export const { GET, HEAD } = createUploadsRoute({
+  authorize: async (request, path) => !!(await getSession(request)) && canRead(path),
+  cacheControl: "private, no-cache", // ortak önbellekler ve CDN özel dosyaları saklamasın
+});
+```
 
 ## Bun
 
@@ -432,7 +443,8 @@ Tüm stiller `@layer thefinder` içindedir, yani katman dışında yazdığını
 - **Path traversal:** `..` içeren yollar çözülmeye çalışılmaz, doğrudan reddedilir. Kök dışına işaret eden symlink'ler gizlenir.
 - **CSRF:** Tüm değişiklik isteklerinde `x-thefinder` başlığı zorunludur; değişiklik yapan komutlar GET ile çalışmaz.
 - **Yetkilendirme:** Volume bazında `readOnly`, `permission(action, path)`, uzantı izin ve yasak listeleri, `maxUploadSize`; komut bazında `authorize` hook'u.
-- **Arşivler:** Zip-slip ve zip bombası koruması (`maxExtractSize`).
+- **Herkese açık dosyalar:** `/uploads`, `authorize` ve `permission` kurallarına uymaz; dosyalar özelse ona ayrıca `authorize` verin.
+- **Arşivler:** Zip-slip ve zip bombası koruması (`maxExtractSize`, `maxExtractEntries`).
 - **İstek boyutu:** `maxRequestSize` verilirse `POST` gövdeleri sınırlanır; daha büyükleri belleğe alınmadan reddedilir.
 - **İç klasörler:** `.tf-trash`, `.tf-versions` ve `.tf-thumbs` hiçbir komutla, aramayla veya `/uploads` adresiyle erişilemez; bu adla klasör de oluşturulamaz.
 - **Aktif içerik:** Yüklenen HTML ve SVG dosyaları sandbox CSP ile sunulur, uygulamanızın origin'inde script çalıştıramaz.

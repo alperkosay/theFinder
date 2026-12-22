@@ -35,7 +35,10 @@ function dosToMs(date: number, time: number): number {
   return new Date(((date >> 9) & 0x7f) + 1980, ((date >> 5) & 0x0f) - 1, date & 0x1f, (time >> 11) & 0x1f, (time >> 5) & 0x3f, (time & 0x1f) * 2).getTime();
 }
 
-export async function readZipEntries(read: RangeReader, fileSize: number): Promise<ZipEntry[]> {
+/** The list of entries is read into memory, so its size is bounded: about 300 bytes per entry on average. */
+const MAX_DIRECTORY_BYTES = 32 * 1024 * 1024;
+
+export async function readZipEntries(read: RangeReader, fileSize: number, maxEntries = Infinity): Promise<ZipEntry[]> {
   if (fileSize < 22) invalid();
   const tailLen = Math.min(fileSize, 22 + 0xffff + 20);
   const tailStart = fileSize - tailLen;
@@ -64,6 +67,8 @@ export async function readZipEntries(read: RangeReader, fileSize: number): Promi
     cdOffset = u64(z, 48);
   }
   if (cdOffset + cdSize > fileSize) invalid();
+
+  if (count > maxEntries || cdSize > MAX_DIRECTORY_BYTES) throw new TheFinderError("TOO_LARGE", "The archive contains too many files");
 
   const cd = await readRange(read, cdOffset, cdSize);
   const entries: ZipEntry[] = [];

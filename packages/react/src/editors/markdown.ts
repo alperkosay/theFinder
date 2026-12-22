@@ -7,7 +7,8 @@ import { escapeHtml, langOf, toLines, tokenize } from "./highlight";
 
 /** `url` comes from already-escaped text; only the scheme needs checking. */
 function safeUrl(url: string): string {
-  const u = url.trim();
+  // Browsers ignore leading control characters, so "\u0001javascript:" must be read as they read it.
+  const u = url.replace(/^[\u0000-\u0020]+/, "").trim();
   if (/^(https?:|mailto:|tel:|#|\/|\.\/|\.\.\/)/i.test(u) || !/^[a-z][a-z0-9+.-]*:/i.test(u)) return u;
   return "#";
 }

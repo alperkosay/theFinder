@@ -180,7 +180,18 @@ createTheFinder({
 - Returning `false` gives 403, throwing `UNAUTHORIZED` gives 401.
 - Returning `{ readOnly: true }` makes every volume read-only for that request. The UI hides write actions by itself, and the API rejects writes with a `READ_ONLY` error.
 - When the UI receives a 401 it calls `onUnauthorized`, for example `<TheFinder onUnauthorized={() => location.assign("/login")} />`.
-- To protect `/uploads` as well: `createUploadsRoute({ authorize: (request) => isSignedIn(request) })`.
+
+> **`/uploads` has its own lock.** `authorize` and `permission` protect the API only. `createUploadsRoute` and `createFileServer` serve every non-hidden file to anyone who knows its address, so private files need an `authorize` there too:
+
+```ts
+const canRead = (path: string) => !path.startsWith("/private/");
+const volumes = [{ id: "uploads", driver, url: "/uploads", permission: (action, path) => action !== "read" || canRead(path) }];
+
+export const { GET, HEAD } = createUploadsRoute({
+  authorize: async (request, path) => !!(await getSession(request)) && canRead(path),
+  cacheControl: "private, no-cache", // keep shared caches and CDNs from storing private files
+});
+```
 
 ## Bun
 
@@ -432,7 +443,8 @@ All styles live in `@layer thefinder`, so any rule you write outside the layer w
 - **Path traversal:** Paths containing `..` are not resolved, they are rejected outright. Symlinks pointing outside the root are hidden.
 - **CSRF:** Every mutating request needs the `x-thefinder` header; mutating commands do not run over GET.
 - **Authorization:** Per volume `readOnly`, `permission(action, path)`, extension allow and deny lists, `maxUploadSize`; per command the `authorize` hook.
-- **Archives:** Zip-slip and zip-bomb protection (`maxExtractSize`).
+- **Public files:** `/uploads` does not follow `authorize` or `permission`; give it its own `authorize` when files are private.
+- **Archives:** Zip-slip and zip-bomb protection (`maxExtractSize`, `maxExtractEntries`).
 - **Request size:** set `maxRequestSize` to cap `POST` bodies; larger ones are refused before they are buffered.
 - **Internal folders:** `.tf-trash`, `.tf-versions` and `.tf-thumbs` cannot be reached by any command, search or the `/uploads` URL, and no folder can be created with those names.
 - **Active content:** Uploaded HTML and SVG files are served with a sandbox CSP, so they cannot run scripts on your app's origin.

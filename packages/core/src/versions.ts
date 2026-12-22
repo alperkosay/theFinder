@@ -182,13 +182,40 @@ async function moveGroup(vol: Volume, from: VolumePath, to: VolumePath): Promise
   await trim(vol, to);
 }
 
+/**
+ * The histories of a volume, scanned at most once per command. Finding the ones below a folder means
+ * reading the `file.json` of every history, too much to repeat for each folder of a selection.
+ */
+export class HistoryIndex {
+  private readonly scans = new Map<Volume, Promise<VersionGroup[]>>();
+
+  groups(vol: Volume): Promise<VersionGroup[]> {
+    let scan = this.scans.get(vol);
+    if (!scan) this.scans.set(vol, (scan = scanGroups(vol)));
+    return scan;
+  }
+
+  /** Call when a history was added or changed outside the index. */
+  reset(vol: Volume): void {
+    this.scans.delete(vol);
+  }
+}
+
 /** Keeps histories attached after a rename or move inside the same volume. Best effort. */
-export async function relocateVersions(vol: Volume, from: VolumePath, to: VolumePath, kind: DriverStat["kind"]): Promise<void> {
+export async function relocateVersions(vol: Volume, from: VolumePath, to: VolumePath, kind: DriverStat["kind"], index = new HistoryIndex()): Promise<void> {
   if (!(await hasVersions(vol))) return;
   try {
-    if (kind === "file") return await moveGroup(vol, from, to);
-    for (const g of await scanGroups(vol)) {
-      if (g.path && g.path !== from && isInside(from, g.path)) await moveGroup(vol, g.path, to + g.path.slice(from.length));
+    if (kind === "file") {
+      await moveGroup(vol, from, to);
+      index.reset(vol);
+      return;
+    }
+    for (const g of await index.groups(vol)) {
+      if (!g.path || g.path === from || !isInside(from, g.path)) continue;
+      const path = to + g.path.slice(from.length);
+      await moveGroup(vol, g.path, path);
+      g.path = path;
+      g.dir = await groupDir(path);
     }
   } catch (e) {
     console.warn("[thefinder] could not move version history:", from, "→", to, (e as Error)?.message ?? e);
@@ -196,15 +223,17 @@ export async function relocateVersions(vol: Volume, from: VolumePath, to: Volume
 }
 
 /** Drops the history of a file (or of every file below a folder) that was deleted for good. */
-export async function forgetVersions(vol: Volume, path: VolumePath, kind: DriverStat["kind"]): Promise<void> {
+export async function forgetVersions(vol: Volume, path: VolumePath, kind: DriverStat["kind"], index = new HistoryIndex()): Promise<void> {
   if (!(await hasVersions(vol))) return;
   try {
     if (kind === "file") {
       await vol.driver.remove(await groupDir(path)).catch(ignoreMissing);
       return;
     }
-    for (const g of await scanGroups(vol)) {
-      if (g.path && isInside(path, g.path)) await vol.driver.remove(g.dir).catch(ignoreMissing);
+    for (const g of await index.groups(vol)) {
+      if (!g.path || !isInside(path, g.path)) continue;
+      await vol.driver.remove(g.dir).catch(ignoreMissing);
+      g.path = null;
     }
   } catch (e) {
     console.warn("[thefinder] could not remove version history:", path, (e as Error)?.message ?? e);
